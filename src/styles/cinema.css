@@ -1,0 +1,1331 @@
+/* ============================================================================
+   Void Sovereign — Battle Cinema 3D, Interactive Battle Scan & Hotseat Handoff
+   Aerospace Tactical Command CIC aesthetic (strictly zero purple-on-dark)
+   ============================================================================ */
+
+.cinema-root {
+  position: fixed;
+  inset: 0;
+  width: 100vw;
+  height: 100vh;
+  overflow: hidden;
+  background: #04070e;
+  color: var(--text-primary, #edf2f7);
+  font-family: var(--font-sans, 'Bahnschrift', 'Segoe UI', system-ui, -apple-system, sans-serif);
+  user-select: none;
+  z-index: 50;
+}
+
+.cinema-canvas-host {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  cursor: crosshair;
+}
+
+.cinema-canvas-host.is-free-cam {
+  cursor: grab;
+}
+
+.cinema-canvas-host.is-free-cam:active {
+  cursor: grabbing;
+}
+
+/* Optional cinematic letterbox bars */
+.cinema-letterbox {
+  position: absolute;
+  left: 0;
+  right: 0;
+  height: 54px;
+  background: rgba(4, 7, 14, 0.92);
+  pointer-events: none;
+  z-index: 8;
+  transition: transform 0.28s ease, opacity 0.28s ease;
+}
+
+.cinema-letterbox-top {
+  top: 0;
+  border-bottom: 1px solid rgba(165, 195, 225, 0.14);
+}
+
+.cinema-letterbox-bottom {
+  bottom: 0;
+  border-top: 1px solid rgba(165, 195, 225, 0.14);
+}
+
+.cinema-letterbox.is-hidden {
+  opacity: 0;
+  transform: scaleY(0);
+}
+
+/* ============================================================================
+   Top CIC Telemetry Bar
+   ============================================================================ */
+
+.cinema-top-hud {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  z-index: 20;
+  display: grid;
+  grid-template-columns: minmax(270px, 1fr) minmax(240px, 1.15fr) minmax(270px, 1fr);
+  align-items: center;
+  gap: 14px;
+  padding: 10px 18px;
+  background: linear-gradient(180deg, rgba(8, 12, 18, 0.9) 0%, rgba(8, 12, 18, 0.62) 78%, rgba(8, 12, 18, 0) 100%);
+  pointer-events: none;
+}
+
+.cinema-top-hud > * {
+  pointer-events: auto;
+}
+
+.cinema-fleet-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  background: rgba(14, 21, 32, 0.8);
+  border: 1px solid var(--border-subtle, rgba(165, 195, 225, 0.16));
+  border-radius: 6px;
+  padding: 8px 12px;
+  backdrop-filter: blur(8px);
+}
+
+.cinema-fleet-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 12px;
+}
+
+.cinema-fleet-side {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.cinema-side-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+  flex-shrink: 0;
+}
+
+.cinema-side-dot.attacker {
+  background: var(--cyan, #38bdf8);
+}
+
+.cinema-side-dot.defender {
+  background: var(--crimson, #f43f5e);
+}
+
+.cinema-fleet-name {
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  color: var(--text-primary, #edf2f7);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.cinema-fleet-metrics {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-family: var(--font-mono, 'Cascadia Code', 'Consolas', monospace);
+  font-variant-numeric: tabular-nums;
+  font-size: 11px;
+  color: var(--text-secondary, #8fa3b8);
+  flex-shrink: 0;
+}
+
+.cinema-fleet-metrics strong {
+  color: var(--text-primary, #edf2f7);
+  font-weight: 600;
+}
+
+.cinema-strength-bars {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+}
+
+.cinema-bar-track {
+  height: 5px;
+  border-radius: 2px;
+  background: rgba(148, 163, 184, 0.18);
+  overflow: hidden;
+}
+
+.cinema-bar-track.is-rtl {
+  direction: rtl;
+}
+
+.cinema-bar-fill {
+  height: 100%;
+  transition: width 0.14s linear;
+}
+
+.cinema-bar-fill.attacker {
+  background: var(--cyan, #38bdf8);
+}
+
+.cinema-bar-fill.defender {
+  background: var(--crimson, #f43f5e);
+}
+
+/* Center Act & Director Caption */
+.cinema-director-pill {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 3px;
+  padding: 7px 14px;
+  background: rgba(14, 21, 32, 0.8);
+  border: 1px solid var(--border-subtle, rgba(165, 195, 225, 0.16));
+  border-radius: 6px;
+  backdrop-filter: blur(8px);
+}
+
+.cinema-director-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-family: var(--font-mono, 'Cascadia Code', 'Consolas', monospace);
+  font-size: 10px;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: var(--text-secondary, #8fa3b8);
+}
+
+.cinema-act-badge {
+  color: var(--amber, #e8a838);
+  font-weight: 700;
+}
+
+.cinema-slowmo-badge {
+  padding: 1px 6px;
+  border-radius: 3px;
+  background: rgba(232, 168, 56, 0.18);
+  border: 1px solid rgba(232, 168, 56, 0.5);
+  color: var(--amber, #e8a838);
+  font-weight: 700;
+}
+
+.cinema-caption {
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: var(--text-primary, #edf2f7);
+  max-width: 100%;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.cinema-subtitle {
+  font-size: 11px;
+  color: var(--text-muted, #5b6e84);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 100%;
+}
+
+/* Right Top Actions */
+.cinema-top-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.cinema-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 34px;
+  padding: 0 12px;
+  border-radius: 5px;
+  border: 1px solid var(--border-subtle, rgba(165, 195, 225, 0.18));
+  background: rgba(14, 21, 32, 0.86);
+  color: var(--text-primary, #edf2f7);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  cursor: pointer;
+  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+  backdrop-filter: blur(6px);
+}
+
+.cinema-btn:hover:not(:disabled) {
+  background: var(--bg-hover, #1b2a3f);
+  border-color: var(--border-strong, rgba(165, 195, 225, 0.36));
+}
+
+.cinema-btn:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+
+.cinema-btn-icon {
+  width: 34px;
+  padding: 0;
+}
+
+.cinema-btn-scanner {
+  border-color: rgba(56, 189, 248, 0.42);
+  color: #bae6fd;
+  background: rgba(14, 28, 44, 0.88);
+  text-transform: uppercase;
+  font-size: 11px;
+  letter-spacing: 0.07em;
+}
+
+.cinema-btn-scanner:hover:not(:disabled) {
+  background: rgba(20, 44, 68, 0.94);
+  border-color: var(--cyan, #38bdf8);
+  color: #ffffff;
+}
+
+.cinema-btn-scanner.is-active {
+  background: rgba(56, 189, 248, 0.22);
+  border-color: var(--cyan, #38bdf8);
+  color: #ffffff;
+}
+
+.cinema-btn-primary {
+  background: var(--amber, #e8a838);
+  border-color: var(--amber, #e8a838);
+  color: #080c12;
+  font-weight: 700;
+}
+
+.cinema-btn-primary:hover:not(:disabled) {
+  background: #f0b84f;
+  border-color: #f0b84f;
+  color: #080c12;
+}
+
+.cinema-btn-active {
+  background: rgba(56, 189, 248, 0.18);
+  border-color: rgba(56, 189, 248, 0.55);
+  color: #e0f2fe;
+}
+
+/* ============================================================================
+   Interactive 60 FPS Battle Scan Overlay
+   ============================================================================ */
+
+.cinema-scan-overlay {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 12;
+  overflow: hidden;
+}
+
+.cinema-scan-banner {
+  position: absolute;
+  top: 76px;
+  left: 18px;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 10px;
+  border-radius: 4px;
+  background: rgba(8, 18, 30, 0.82);
+  border: 1px solid rgba(56, 189, 248, 0.42);
+  font-family: var(--font-mono, 'Cascadia Code', 'Consolas', monospace);
+  font-size: 11px;
+  letter-spacing: 0.06em;
+  color: #bae6fd;
+  pointer-events: none;
+}
+
+.cinema-scan-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--cyan, #38bdf8);
+  animation: cinema-pulse 1.4s ease-in-out infinite;
+}
+
+@keyframes cinema-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.35; }
+}
+
+.cinema-scan-svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+
+.cinema-target-line {
+  fill: none;
+  stroke-dasharray: 5 5;
+  animation: cinema-dash 0.9s linear infinite;
+}
+
+.cinema-target-line.attacker {
+  stroke: rgba(56, 189, 248, 0.52);
+  stroke-width: 1.25;
+}
+
+.cinema-target-line.defender {
+  stroke: rgba(244, 63, 94, 0.52);
+  stroke-width: 1.25;
+}
+
+.cinema-target-line.is-selected {
+  stroke: rgba(232, 168, 56, 0.92);
+  stroke-width: 1.9;
+}
+
+@keyframes cinema-dash {
+  to {
+    stroke-dashoffset: -20;
+  }
+}
+
+.cinema-marker {
+  position: absolute;
+  top: 0;
+  left: 0;
+  pointer-events: auto;
+  background: transparent;
+  border: none;
+  padding: 0;
+  margin: 0;
+  cursor: pointer;
+  outline: none;
+  will-change: transform;
+}
+
+.cinema-marker-box {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  border-radius: 2px;
+}
+
+/* Tactical corner brackets using linear gradients */
+.cinema-marker-box::before,
+.cinema-marker-box::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+.cinema-marker-corner {
+  position: absolute;
+  width: 7px;
+  height: 7px;
+  border-color: var(--marker-color, #38bdf8);
+  border-style: solid;
+  pointer-events: none;
+}
+
+.cinema-marker-corner.tl {
+  top: 0;
+  left: 0;
+  border-width: 2px 0 0 2px;
+}
+
+.cinema-marker-corner.tr {
+  top: 0;
+  right: 0;
+  border-width: 2px 2px 0 0;
+}
+
+.cinema-marker-corner.bl {
+  bottom: 0;
+  left: 0;
+  border-width: 0 0 2px 2px;
+}
+
+.cinema-marker-corner.br {
+  bottom: 0;
+  right: 0;
+  border-width: 0 2px 2px 0;
+}
+
+.cinema-marker.side-attacker {
+  --marker-color: #38bdf8;
+}
+
+.cinema-marker.side-defender {
+  --marker-color: #f43f5e;
+}
+
+.cinema-marker.is-selected {
+  --marker-color: #e8a838;
+  z-index: 4;
+}
+
+.cinema-marker.is-selected .cinema-marker-box {
+  background: rgba(232, 168, 56, 0.1);
+}
+
+.cinema-marker.is-dead {
+  opacity: 0.58;
+}
+
+.cinema-marker.is-drone .cinema-marker-corner {
+  width: 4px;
+  height: 4px;
+}
+
+.cinema-marker-bars {
+  position: absolute;
+  left: 50%;
+  top: calc(100% + 3px);
+  transform: translateX(-50%);
+  width: max(32px, 100%);
+  max-width: 76px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  pointer-events: none;
+}
+
+.cinema-mini-bar {
+  height: 3px;
+  width: 100%;
+  background: rgba(8, 12, 18, 0.82);
+  border: 1px solid rgba(165, 195, 225, 0.16);
+  border-radius: 1px;
+  overflow: hidden;
+}
+
+.cinema-mini-bar-fill {
+  height: 100%;
+}
+
+.cinema-mini-bar-fill.hp-high {
+  background: #2dd4bf;
+}
+
+.cinema-mini-bar-fill.hp-mid {
+  background: #e8a838;
+}
+
+.cinema-mini-bar-fill.hp-low {
+  background: #f43f5e;
+}
+
+.cinema-mini-bar-fill.shield {
+  background: #38bdf8;
+}
+
+.cinema-marker-label {
+  position: absolute;
+  left: 50%;
+  bottom: calc(100% + 4px);
+  transform: translateX(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 5px;
+  border-radius: 2px;
+  background: rgba(8, 12, 18, 0.84);
+  border: 1px solid rgba(165, 195, 225, 0.22);
+  font-family: var(--font-mono, 'Cascadia Code', 'Consolas', monospace);
+  font-size: 10px;
+  line-height: 1.3;
+  color: var(--text-primary, #edf2f7);
+  white-space: nowrap;
+  pointer-events: none;
+}
+
+.cinema-marker.is-selected .cinema-marker-label {
+  border-color: rgba(232, 168, 56, 0.72);
+  color: #fde68a;
+}
+
+.cinema-marker-tag {
+  font-size: 9px;
+  font-weight: 700;
+  padding: 0 3px;
+  border-radius: 2px;
+  letter-spacing: 0.04em;
+}
+
+.cinema-marker-tag.cloaked {
+  background: rgba(56, 189, 248, 0.22);
+  color: #7dd3fc;
+}
+
+.cinema-marker-tag.hacked {
+  background: rgba(232, 168, 56, 0.24);
+  color: #fcd34d;
+}
+
+.cinema-marker-tag.dead {
+  background: rgba(244, 63, 94, 0.24);
+  color: #fda4af;
+}
+
+/* ============================================================================
+   Tactical Scanner Inspector Drawer (Right)
+   ============================================================================ */
+
+.cinema-inspector {
+  position: absolute;
+  top: 76px;
+  right: 18px;
+  width: 336px;
+  max-height: calc(100vh - 196px);
+  overflow-y: auto;
+  z-index: 24;
+  background: rgba(14, 21, 32, 0.94);
+  border: 1px solid var(--border-strong, rgba(165, 195, 225, 0.3));
+  border-radius: 7px;
+  backdrop-filter: blur(12px);
+  box-shadow: 0 18px 40px rgba(0, 0, 0, 0.55);
+  display: flex;
+  flex-direction: column;
+}
+
+.cinema-inspector-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 12px 14px;
+  border-bottom: 1px solid var(--border-subtle, rgba(165, 195, 225, 0.16));
+  background: rgba(21, 32, 48, 0.72);
+}
+
+.cinema-inspector-title-wrap {
+  min-width: 0;
+}
+
+.cinema-inspector-eyebrow {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-family: var(--font-mono, 'Cascadia Code', 'Consolas', monospace);
+  font-size: 10px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  margin-bottom: 3px;
+}
+
+.cinema-inspector-eyebrow .side-attacker {
+  color: var(--cyan, #38bdf8);
+}
+
+.cinema-inspector-eyebrow .side-defender {
+  color: var(--crimson, #f43f5e);
+}
+
+.cinema-inspector-name {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 700;
+  color: var(--text-primary, #edf2f7);
+  line-height: 1.2;
+}
+
+.cinema-inspector-sub {
+  font-size: 12px;
+  color: var(--text-secondary, #8fa3b8);
+  margin-top: 2px;
+}
+
+.cinema-inspector-body {
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.cinema-status-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.cinema-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border-radius: 4px;
+  font-family: var(--font-mono, 'Cascadia Code', 'Consolas', monospace);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+}
+
+.cinema-status-pill.status-ok {
+  background: rgba(45, 212, 191, 0.16);
+  border: 1px solid rgba(45, 212, 191, 0.45);
+  color: #5eead4;
+}
+
+.cinema-status-pill.status-cloaked {
+  background: rgba(56, 189, 248, 0.16);
+  border: 1px solid rgba(56, 189, 248, 0.48);
+  color: #7dd3fc;
+}
+
+.cinema-status-pill.status-hacked {
+  background: rgba(232, 168, 56, 0.18);
+  border: 1px solid rgba(232, 168, 56, 0.55);
+  color: #fcd34d;
+}
+
+.cinema-status-pill.status-dead {
+  background: rgba(244, 63, 94, 0.18);
+  border: 1px solid rgba(244, 63, 94, 0.55);
+  color: #fda4af;
+}
+
+.cinema-vitals-block {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  border-radius: 5px;
+  background: rgba(8, 12, 18, 0.65);
+  border: 1px solid var(--border-subtle, rgba(165, 195, 225, 0.14));
+}
+
+.cinema-vital-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.cinema-vital-head {
+  display: flex;
+  justify-content: space-between;
+  font-size: 11px;
+  color: var(--text-secondary, #8fa3b8);
+  font-family: var(--font-mono, 'Cascadia Code', 'Consolas', monospace);
+  font-variant-numeric: tabular-nums;
+}
+
+.cinema-vital-head strong {
+  color: var(--text-primary, #edf2f7);
+}
+
+.cinema-vital-track {
+  height: 6px;
+  border-radius: 2px;
+  background: rgba(148, 163, 184, 0.16);
+  overflow: hidden;
+}
+
+.cinema-vital-fill {
+  height: 100%;
+  transition: width 0.12s linear;
+}
+
+.cinema-vital-fill.hp {
+  background: var(--emerald, #2dd4bf);
+}
+
+.cinema-vital-fill.hp.low {
+  background: var(--crimson, #f43f5e);
+}
+
+.cinema-vital-fill.shield {
+  background: var(--cyan, #38bdf8);
+}
+
+.cinema-stats-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 6px;
+}
+
+.cinema-stat-cell {
+  padding: 7px 8px;
+  border-radius: 5px;
+  background: rgba(21, 32, 48, 0.62);
+  border: 1px solid var(--border-subtle, rgba(165, 195, 225, 0.14));
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.cinema-stat-label {
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--text-muted, #5b6e84);
+}
+
+.cinema-stat-value {
+  font-family: var(--font-mono, 'Cascadia Code', 'Consolas', monospace);
+  font-variant-numeric: tabular-nums;
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--text-primary, #edf2f7);
+}
+
+.cinema-module-card {
+  padding: 9px 10px;
+  border-radius: 5px;
+  background: rgba(21, 32, 48, 0.56);
+  border: 1px solid var(--border-subtle, rgba(165, 195, 225, 0.15));
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.cinema-module-label {
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--text-muted, #5b6e84);
+}
+
+.cinema-module-name {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--text-primary, #edf2f7);
+}
+
+.cinema-module-desc {
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--text-secondary, #8fa3b8);
+}
+
+.cinema-counter-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 3px;
+}
+
+.cinema-tag {
+  font-size: 10px;
+  padding: 2px 6px;
+  border-radius: 3px;
+  background: rgba(45, 212, 191, 0.12);
+  border: 1px solid rgba(45, 212, 191, 0.3);
+  color: #99f6e4;
+}
+
+.cinema-tag.weak {
+  background: rgba(244, 63, 94, 0.12);
+  border-color: rgba(244, 63, 94, 0.32);
+  color: #fecdd3;
+}
+
+.cinema-target-box {
+  padding: 9px 10px;
+  border-radius: 5px;
+  background: rgba(8, 12, 18, 0.72);
+  border: 1px solid rgba(56, 189, 248, 0.25);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.cinema-death-box {
+  padding: 10px 11px;
+  border-radius: 5px;
+  background: rgba(244, 63, 94, 0.12);
+  border: 1px solid rgba(244, 63, 94, 0.42);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+}
+
+.cinema-death-title {
+  font-family: var(--font-mono, 'Cascadia Code', 'Consolas', monospace);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  color: #fda4af;
+  text-transform: uppercase;
+}
+
+.cinema-death-reason {
+  color: var(--text-primary, #edf2f7);
+  font-weight: 600;
+}
+
+.cinema-death-meta {
+  font-size: 11px;
+  color: #fecdd3;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+/* ============================================================================
+   Bottom Transport & Narrative Timeline Scrubber
+   ============================================================================ */
+
+.cinema-bottom-hud {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 22;
+  padding: 10px 18px 14px;
+  background: linear-gradient(0deg, rgba(8, 12, 18, 0.94) 0%, rgba(8, 12, 18, 0.72) 82%, rgba(8, 12, 18, 0) 100%);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.cinema-timeline-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.cinema-time-readout {
+  font-family: var(--font-mono, 'Cascadia Code', 'Consolas', monospace);
+  font-variant-numeric: tabular-nums;
+  font-size: 12px;
+  color: var(--text-secondary, #8fa3b8);
+  min-width: 96px;
+}
+
+.cinema-time-readout strong {
+  color: var(--text-primary, #edf2f7);
+}
+
+.cinema-scrubber-wrap {
+  position: relative;
+  flex: 1;
+  height: 28px;
+  display: flex;
+  align-items: center;
+  cursor: pointer;
+}
+
+.cinema-scrubber-track {
+  position: relative;
+  width: 100%;
+  height: 6px;
+  border-radius: 3px;
+  background: rgba(148, 163, 184, 0.24);
+  overflow: visible;
+}
+
+.cinema-scrubber-fill {
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  border-radius: 3px;
+  background: linear-gradient(90deg, #38bdf8 0%, #e8a838 100%);
+  pointer-events: none;
+}
+
+.cinema-scrubber-thumb {
+  position: absolute;
+  top: 50%;
+  width: 13px;
+  height: 13px;
+  border-radius: 50%;
+  background: #edf2f7;
+  border: 2px solid #080c12;
+  transform: translate(-50%, -50%);
+  pointer-events: none;
+  box-shadow: 0 0 0 2px rgba(232, 168, 56, 0.65);
+}
+
+.cinema-beat-pin {
+  position: absolute;
+  top: 50%;
+  width: 10px;
+  height: 10px;
+  padding: 0;
+  border: 1.5px solid #080c12;
+  background: #38bdf8;
+  transform: translate(-50%, -50%) rotate(45deg);
+  cursor: pointer;
+  z-index: 3;
+  transition: transform 0.12s ease;
+}
+
+.cinema-beat-pin:hover {
+  transform: translate(-50%, -50%) rotate(45deg) scale(1.32);
+  z-index: 5;
+}
+
+.cinema-beat-pin.severity-tactical {
+  background: var(--amber, #e8a838);
+}
+
+.cinema-beat-pin.severity-critical {
+  background: var(--crimson, #f43f5e);
+  width: 11px;
+  height: 11px;
+}
+
+.cinema-beat-tooltip {
+  position: absolute;
+  bottom: calc(100% + 10px);
+  transform: translateX(-50%);
+  padding: 5px 9px;
+  border-radius: 4px;
+  background: rgba(14, 21, 32, 0.96);
+  border: 1px solid var(--border-strong, rgba(165, 195, 225, 0.34));
+  font-size: 11px;
+  color: var(--text-primary, #edf2f7);
+  white-space: nowrap;
+  pointer-events: none;
+  z-index: 30;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.45);
+}
+
+.cinema-beat-tooltip-time {
+  font-family: var(--font-mono, 'Cascadia Code', 'Consolas', monospace);
+  color: var(--amber, #e8a838);
+  margin-right: 6px;
+}
+
+.cinema-controls-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.cinema-controls-group {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.cinema-speed-group {
+  display: inline-flex;
+  border: 1px solid var(--border-subtle, rgba(165, 195, 225, 0.18));
+  border-radius: 5px;
+  overflow: hidden;
+  background: rgba(14, 21, 32, 0.85);
+}
+
+.cinema-speed-btn {
+  height: 32px;
+  padding: 0 9px;
+  border: none;
+  border-right: 1px solid var(--border-subtle, rgba(165, 195, 225, 0.14));
+  background: transparent;
+  color: var(--text-secondary, #8fa3b8);
+  font-family: var(--font-mono, 'Cascadia Code', 'Consolas', monospace);
+  font-variant-numeric: tabular-nums;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.cinema-speed-btn:last-child {
+  border-right: none;
+}
+
+.cinema-speed-btn:hover {
+  background: rgba(27, 42, 63, 0.7);
+  color: var(--text-primary, #edf2f7);
+}
+
+.cinema-speed-btn.is-active {
+  background: rgba(232, 168, 56, 0.2);
+  color: var(--amber, #e8a838);
+}
+
+.cinema-cam-hint {
+  font-size: 11px;
+  color: var(--text-secondary, #8fa3b8);
+  padding: 0 6px;
+}
+
+.cinema-quality-pill {
+  height: 32px;
+  padding: 0 10px;
+  border-radius: 5px;
+  border: 1px solid var(--border-subtle, rgba(165, 195, 225, 0.18));
+  background: rgba(14, 21, 32, 0.8);
+  color: var(--text-secondary, #8fa3b8);
+  font-family: var(--font-mono, 'Cascadia Code', 'Consolas', monospace);
+  font-size: 11px;
+  letter-spacing: 0.06em;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+}
+
+.cinema-quality-pill:hover {
+  color: var(--text-primary, #edf2f7);
+  border-color: var(--border-strong, rgba(165, 195, 225, 0.34));
+}
+
+.cinema-export-toast {
+  position: absolute;
+  bottom: 96px;
+  right: 18px;
+  z-index: 28;
+  padding: 8px 12px;
+  border-radius: 5px;
+  background: rgba(14, 21, 32, 0.94);
+  border: 1px solid rgba(45, 212, 191, 0.45);
+  color: #99f6e4;
+  font-size: 12px;
+  box-shadow: 0 10px 24px rgba(0, 0, 0, 0.45);
+}
+
+.cinema-export-toast.is-error {
+  border-color: rgba(244, 63, 94, 0.55);
+  color: #fda4af;
+}
+
+/* ============================================================================
+   Post-Battle Summary Card
+   ============================================================================ */
+
+.cinema-summary-backdrop {
+  position: absolute;
+  inset: 0;
+  z-index: 35;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  background: rgba(4, 7, 14, 0.68);
+  backdrop-filter: blur(6px);
+}
+
+.cinema-summary-card {
+  width: min(760px, 100%);
+  max-height: calc(100vh - 64px);
+  overflow-y: auto;
+  background: var(--bg-panel, #0e1520);
+  border: 1px solid var(--border-strong, rgba(165, 195, 225, 0.34));
+  border-radius: 8px;
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.68);
+  display: flex;
+  flex-direction: column;
+}
+
+.cinema-summary-hero {
+  padding: 18px 22px;
+  border-bottom: 1px solid var(--border-subtle, rgba(165, 195, 225, 0.16));
+  background: linear-gradient(90deg, rgba(21, 32, 48, 0.92) 0%, rgba(14, 21, 32, 0.92) 100%);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+
+.cinema-summary-eyebrow {
+  font-family: var(--font-mono, 'Cascadia Code', 'Consolas', monospace);
+  font-size: 11px;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: var(--amber, #e8a838);
+  margin-bottom: 4px;
+}
+
+.cinema-summary-title {
+  margin: 0;
+  font-size: 22px;
+  font-weight: 700;
+  color: var(--text-primary, #edf2f7);
+}
+
+.cinema-summary-stars {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 12px;
+  border-radius: 6px;
+  background: rgba(232, 168, 56, 0.12);
+  border: 1px solid rgba(232, 168, 56, 0.42);
+}
+
+.cinema-summary-body {
+  padding: 18px 22px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.cinema-summary-sides {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+}
+
+.cinema-summary-side-box {
+  padding: 12px 14px;
+  border-radius: 6px;
+  background: rgba(8, 12, 18, 0.68);
+  border: 1px solid var(--border-subtle, rgba(165, 195, 225, 0.16));
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.cinema-summary-side-box.winner {
+  border-color: rgba(232, 168, 56, 0.55);
+}
+
+.cinema-summary-side-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.cinema-summary-kv {
+  display: flex;
+  justify-content: space-between;
+  font-size: 12px;
+  color: var(--text-secondary, #8fa3b8);
+}
+
+.cinema-summary-kv strong {
+  font-family: var(--font-mono, 'Cascadia Code', 'Consolas', monospace);
+  font-variant-numeric: tabular-nums;
+  color: var(--text-primary, #edf2f7);
+}
+
+.cinema-mvp-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 11px 14px;
+  border-radius: 6px;
+  background: rgba(232, 168, 56, 0.1);
+  border: 1px solid rgba(232, 168, 56, 0.36);
+  flex-wrap: wrap;
+}
+
+.cinema-intel-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
+  gap: 8px;
+}
+
+.cinema-intel-card {
+  padding: 9px 10px;
+  border-radius: 5px;
+  background: rgba(21, 32, 48, 0.62);
+  border: 1px solid var(--border-subtle, rgba(165, 195, 225, 0.16));
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 11px;
+}
+
+.cinema-intel-card strong {
+  font-size: 12px;
+  color: var(--text-primary, #edf2f7);
+}
+
+.cinema-summary-footer {
+  padding: 14px 22px;
+  border-top: 1px solid var(--border-subtle, rgba(165, 195, 225, 0.16));
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px;
+}
+
+/* ============================================================================
+   Hotseat Turn Handoff Privacy Screen
+   ============================================================================ */
+
+.handoff-screen {
+  position: fixed;
+  inset: 0;
+  background: #080c12;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  z-index: 40;
+}
+
+.handoff-card {
+  width: min(500px, 100%);
+  padding: 28px 30px;
+  border-radius: 8px;
+  background: var(--bg-panel, #0e1520);
+  border: 1px solid var(--border-strong, rgba(165, 195, 225, 0.3));
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 14px;
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.6);
+}
+
+.handoff-eyebrow {
+  font-family: var(--font-mono, 'Cascadia Code', 'Consolas', monospace);
+  font-size: 11px;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--amber, #e8a838);
+}
+
+.handoff-title {
+  margin: 0;
+  font-size: 24px;
+  font-weight: 700;
+  color: var(--text-primary, #edf2f7);
+}
+
+.handoff-desc {
+  margin: 0;
+  font-size: 14px;
+  line-height: 1.5;
+  color: var(--text-secondary, #8fa3b8);
+}
+
+.handoff-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 6px;
+}
+
+@media (max-width: 960px) {
+  .cinema-top-hud {
+    grid-template-columns: 1fr;
+    gap: 8px;
+  }
+
+  .cinema-summary-sides {
+    grid-template-columns: 1fr;
+  }
+
+  .cinema-inspector {
+    width: calc(100vw - 36px);
+    top: auto;
+    bottom: 112px;
+    max-height: 46vh;
+  }
+}

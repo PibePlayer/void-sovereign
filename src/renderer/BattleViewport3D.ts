@@ -1,0 +1,1631 @@
+import * as THREE from 'three';
+import { EffectComposer } from 'three/examples/jsm/postprocessing/EffectComposer.js';
+import { OutputPass } from 'three/examples/jsm/postprocessing/OutputPass.js';
+import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPass.js';
+import {
+  BattleEntityMeta,
+  BattleEvent,
+  BattleLog,
+  BattleSide,
+  CameraScript,
+  CameraShot,
+  EntityFrameState,
+  FactionId,
+  GraphicsQuality,
+  ProjectedShipMarker,
+} from '../core/types';
+import {
+  getShipBoundingRadius,
+  ShipGeometryFactory,
+  ShipMaterialSet,
+} from './ShipGeometryFactory';
+import { SpaceEnvironment } from './SpaceEnvironment';
+import { VfxManager } from './VfxManager';
+
+export interface BattleViewportCallbacks {
+  onFrameUpdate?: (
+    timeSec: number,
+    playing: boolean,
+    currentShot: CameraShot | null,
+    markers: ProjectedShipMarker[],
+  ) => void;
+  onBattleEvents?: (events: BattleEvent[]) => void;
+}
+
+interface HeroEntityBinding {
+  entityIndex: number;
+  group: THREE.Group;
+  primaryMesh: THREE.Mesh;
+  secondaryMesh: THREE.Mesh;
+  emissiveMesh: THREE.Mesh;
+  shieldMesh: THREE.Mesh;
+  materials: ShipMaterialSet;
+  lastMode: 'normal' | 'cloaked' | 'hacked';
+}
+
+interface InstancedBatchBinding {
+  mesh: THREE.InstancedMesh;
+  entityIndices: number[];
+  factionId: FactionId;
+  side: BattleSide;
+}
+
+interface LiveEntityState {
+  pos: THREE.Vector3;
+  lastAlivePos: THREE.Vector3;
+  quat: THREE.Quaternion;
+  hp: number;
+  shield: number;
+  alive: boolean;
+  visible: boolean;
+  cloaked: boolean;
+  hacked: boolean;
+  targetId: string | null;
+  hasSeenAlive: boolean;
+}
+
+interface ExportJob {
+  recorder: MediaRecorder;
+  chunks: BlobPart[];
+  mimeType: string;
+  resolve: (blob: Blob) => void;
+  reject: (err: Error) => void;
+  onProgress?: (pct: number) => void;
+  prevPlaying: boolean;
+  prevTime: number;
+  prevSpeed: number;
+  prevMode: 'cinematic' | 'free';
+}
+
+const MAX_PROJECTED_MARKERS = 120;
+const RECENT_DEATH_MARKER_WINDOW = 4.0;
+const PICK_SNAP_RADIUS_PX = 30;
+
+function clamp(v: number, min: number, max: number): number {
+  return v < min ? min : v > max ? max : v;
+}
+
+export class BattleViewport3D {
+  private readonly container: HTMLElement;
+  private readonly callbacks: BattleViewportCallbacks;
+
+  private readonly renderer: THREE.WebGLRenderer;
+  private readonly scene: THREE.Scene;
+  private readonly camera: THREE.PerspectiveCamera;
+  private readonly shipFactory: ShipGeometryFactory;
+  private readonly environment: SpaceEnvironment;
+  private readonly vfx: VfxManager;
+  private readonly fleetGroup = new THREE.Group();
+
+  private composer: EffectComposer | null = null;
+  private bloomPass: UnrealBloomPass | null = null;
+  private postProcessingBroken = false;
+
+  private readonly resizeObserver: ResizeObserver;
+  private width = 1;
+  private height = 1;
+
+  // Selection 3D holographic reticle
+  private readonly selectionReticle: THREE.Group;
+  private readonly selectionReticleDisposables: Array<{ dispose: () => void }> = [];
+
+  // Loaded battle data
+  private log: BattleLog | null = null;
+  private script: CameraScript | null = null;
+  private entityIdToIndex = new Map<string, number>();
+  private shieldHitTimes = new Map<string, number[]>();
+  private capitalDeathTimes: number[] = [];
+
+  private heroBindings: HeroEntityBinding[] = [];
+  private instancedBatches: InstancedBatchBinding[] = [];
+  private liveStates: LiveEntityState[] = [];
+
+  // Playback state
+  private timeSec = 0;
+  private playing = false;
+  private speed = 1.0;
+  private quality: GraphicsQuality = 'ultra';
+  private cameraMode: 'cinematic' | 'free' = 'cinematic';
+  private focusEntityId: string | null = null;
+  private selectedEntityId: string | null = null;
+  private lastEventCursorTime = -0.001;
+  private lastShotId: string | null = null;
+
+  // Camera state
+  private readonly camCurrentPos = new THREE.Vector3(0, 95, 250);
+  private readonly camCurrentTarget = new THREE.Vector3(0, 0, 0);
+  private readonly camDesiredPos = new THREE.Vector3(0, 95, 250);
+  private readonly camDesiredTarget = new THREE.Vector3(0, 0, 0);
+
+  // Free camera orbit/pan state
+  private readonly freeTarget = new THREE.Vector3(0, 0, 0);
+  private freeYaw = 0;
+  private freePitch = 0.36;
+  private freeDistance = 260;
+  private dragMode: 'none' | 'orbit' | 'pan' = 'none';
+  private lastPointerX = 0;
+  private lastPointerY = 0;
+
+  // Export WebM state
+  private activeExport: ExportJob | null = null;
+
+  // RAF loop
+  private rafId: number | null = null;
+  private lastRafTimestamp = 0;
+  private disposed = false;
+
+  // Scratch vectors & matrices (zero per-frame heap churn)
+  private readonly tmpPosA = new THREE.Vector3();
+  private readonly tmpPosB = new THREE.Vector3();
+  private readonly tmpQuatA = new THREE.Quaternion();
+  private readonly tmpQuatB = new THREE.Quaternion();
+  private readonly tmpMat = new THREE.Matrix4();
+  private readonly tmpScale = new THREE.Vector3();
+  private readonly tmpColor = new THREE.Color();
+  private readonly tmpVec = new THREE.Vector3();
+  private readonly tmpVec2 = new THREE.Vector3();
+  private readonly tmpCamForward = new THREE.Vector3();
+  private readonly tmpCamRight = new THREE.Vector3();
+  private readonly tmpCamUp = new THREE.Vector3();
+  private readonly tmpRaycaster = new THREE.Raycaster();
+  private readonly tmpNdc = new THREE.Vector2();
+  private readonly tmpSphere = new THREE.Sphere();
+  private readonly tmpHitPoint = new THREE.Vector3();
+  private readonly zeroMatrix = new THREE.Matrix4().makeScale(0, 0, 0);
+
+  // Bound DOM listeners for clean removal
+  private readonly handlePointerDownBound: (e: PointerEvent) => void;
+  private readonly handlePointerMoveBound: (e: PointerEvent) => void;
+  private readonly handlePointerUpBound: (e: PointerEvent) => void;
+  private readonly handleWheelBound: (e: WheelEvent) => void;
+  private readonly handleContextMenuBound: (e: MouseEvent) => void;
+
+  constructor(container: HTMLElement, callbacks?: BattleViewportCallbacks) {
+    this.container = container;
+    this.callbacks = callbacks ?? {};
+
+    this.width = Math.max(1, container.clientWidth || 1280);
+    this.height = Math.max(1, container.clientHeight || 720);
+
+    this.scene = new THREE.Scene();
+    this.scene.background = new THREE.Color('#04070e');
+
+    this.camera = new THREE.PerspectiveCamera(50, this.width / this.height, 0.8, 4200);
+    this.camera.position.copy(this.camCurrentPos);
+    this.camera.lookAt(this.camCurrentTarget);
+
+    this.renderer = new THREE.WebGLRenderer({
+      antialias: true,
+      powerPreference: 'high-performance',
+      preserveDrawingBuffer: true,
+    });
+    this.renderer.setSize(this.width, this.height, false);
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    this.renderer.toneMappingExposure = 1.12;
+    this.renderer.outputColorSpace = THREE.SRGBColorSpace;
+
+    const canvas = this.renderer.domElement;
+    canvas.style.width = '100%';
+    canvas.style.height = '100%';
+    canvas.style.display = 'block';
+    canvas.style.touchAction = 'none';
+    container.appendChild(canvas);
+
+    this.shipFactory = new ShipGeometryFactory();
+    this.environment = new SpaceEnvironment();
+    this.vfx = new VfxManager();
+
+    this.fleetGroup.name = 'battle_fleets';
+    this.scene.add(this.fleetGroup);
+    this.scene.add(this.vfx.group);
+
+    this.selectionReticle = this.createSelectionReticle();
+    this.selectionReticle.visible = false;
+    this.scene.add(this.selectionReticle);
+
+    this.initPostProcessing();
+
+    this.resizeObserver = new ResizeObserver(() => {
+      this.handleResize();
+    });
+    this.resizeObserver.observe(container);
+
+    this.handlePointerDownBound = (e) => this.onPointerDown(e);
+    this.handlePointerMoveBound = (e) => this.onPointerMove(e);
+    this.handlePointerUpBound = (e) => this.onPointerUp(e);
+    this.handleWheelBound = (e) => this.onWheel(e);
+    this.handleContextMenuBound = (e) => {
+      if (this.cameraMode === 'free') {
+        e.preventDefault();
+      }
+    };
+
+    canvas.addEventListener('pointerdown', this.handlePointerDownBound);
+    window.addEventListener('pointermove', this.handlePointerMoveBound);
+    window.addEventListener('pointerup', this.handlePointerUpBound);
+    canvas.addEventListener('wheel', this.handleWheelBound, { passive: false });
+    canvas.addEventListener('contextmenu', this.handleContextMenuBound);
+
+    this.lastRafTimestamp = performance.now();
+    this.rafId = requestAnimationFrame((ts) => this.tickLoop(ts));
+  }
+
+  private createSelectionReticle(): THREE.Group {
+    const g = new THREE.Group();
+    g.name = 'selection_reticle';
+
+    const outerGeo = new THREE.RingGeometry(1.18, 1.32, 40);
+    const outerMat = new THREE.MeshBasicMaterial({
+      color: 0x38bdf8,
+      transparent: true,
+      opacity: 0.9,
+      side: THREE.DoubleSide,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      toneMapped: false,
+    });
+    const ringA = new THREE.Mesh(outerGeo, outerMat);
+    ringA.rotation.x = Math.PI / 2;
+
+    const innerGeo = new THREE.TorusGeometry(1.45, 0.04, 8, 36);
+    const innerMat = new THREE.MeshBasicMaterial({
+      color: 0xfde047,
+      transparent: true,
+      opacity: 0.72,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      toneMapped: false,
+    });
+    const ringB = new THREE.Mesh(innerGeo, innerMat);
+
+    g.add(ringA, ringB);
+    this.selectionReticleDisposables.push(outerGeo, outerMat, innerGeo, innerMat);
+    return g;
+  }
+
+  private initPostProcessing(): void {
+    this.disposeComposer();
+    if (this.postProcessingBroken || this.quality === 'low') {
+      return;
+    }
+
+    try {
+      const composer = new EffectComposer(this.renderer);
+      const renderPass = new RenderPass(this.scene, this.camera);
+      const bloomStrength = this.quality === 'ultra' ? 0.62 : 0.38;
+      const bloomPass = new UnrealBloomPass(
+        new THREE.Vector2(this.width, this.height),
+        bloomStrength,
+        0.48,
+        0.82,
+      );
+      const outputPass = new OutputPass();
+
+      composer.addPass(renderPass);
+      composer.addPass(bloomPass);
+      composer.addPass(outputPass);
+      composer.setSize(this.width, this.height);
+
+      this.composer = composer;
+      this.bloomPass = bloomPass;
+    } catch {
+      this.postProcessingBroken = true;
+      this.disposeComposer();
+    }
+  }
+
+  private disposeComposer(): void {
+    if (this.bloomPass) {
+      this.bloomPass.dispose();
+      this.bloomPass = null;
+    }
+    if (this.composer) {
+      this.composer.dispose();
+      this.composer = null;
+    }
+  }
+
+  private handleResize(): void {
+    if (this.disposed) return;
+    const w = Math.max(1, this.container.clientWidth);
+    const h = Math.max(1, this.container.clientHeight);
+    if (w === this.width && h === this.height) return;
+
+    this.width = w;
+    this.height = h;
+    this.camera.aspect = w / h;
+    this.camera.updateProjectionMatrix();
+    this.renderer.setSize(w, h, false);
+    if (this.composer) {
+      this.composer.setSize(w, h);
+    }
+    if (this.bloomPass) {
+      this.bloomPass.setSize(w, h);
+    }
+  }
+
+  public loadBattle(log: BattleLog, script: CameraScript): void {
+    this.clearBattleScene();
+
+    this.log = log;
+    this.script = script;
+    this.timeSec = 0;
+    this.playing = false;
+    this.lastEventCursorTime = -0.001;
+    this.lastShotId = null;
+    this.focusEntityId = null;
+    this.selectedEntityId = null;
+    this.selectionReticle.visible = false;
+
+    // Build environment & VFX
+    this.environment.build(this.scene, this.renderer, log.setup, this.quality);
+    this.vfx.setQuality(this.quality);
+    this.vfx.loadEvents(log.events);
+
+    // Index shield hit & capital death timestamps for reactive visual feedback
+    this.entityIdToIndex.clear();
+    this.shieldHitTimes.clear();
+    this.capitalDeathTimes = [];
+
+    for (let i = 0; i < log.entities.length; i++) {
+      this.entityIdToIndex.set(log.entities[i].id, i);
+    }
+    for (const ev of log.events) {
+      if (ev.type === 'shield_hit' && ev.targetId) {
+        let list = this.shieldHitTimes.get(ev.targetId);
+        if (!list) {
+          list = [];
+          this.shieldHitTimes.set(ev.targetId, list);
+        }
+        list.push(ev.time);
+      } else if (ev.type === 'capital_destroyed') {
+        this.capitalDeathTimes.push(ev.time);
+      }
+    }
+
+    // Allocate live state array
+    this.liveStates = log.entities.map(() => ({
+      pos: new THREE.Vector3(),
+      lastAlivePos: new THREE.Vector3(),
+      quat: new THREE.Quaternion(),
+      hp: 0,
+      shield: 0,
+      alive: false,
+      visible: false,
+      cloaked: false,
+      hacked: false,
+      targetId: null,
+      hasSeenAlive: false,
+    }));
+
+    // Partition entities: InstancedMesh batches for drones & strikers (< 60 draw calls!),
+    // individual Hero Ship groups for gunships, cruisers, artillery, battleships, dreadnaughts, factories.
+    const instancedBuckets = new Map<
+      string,
+      { factionId: FactionId; side: BattleSide; kind: 'drone' | 'striker'; indices: number[] }
+    >();
+
+    // Count cloaking strikers to keep draw calls bounded even in extreme custom fleets
+    let cloakingStrikerCount = 0;
+    for (const meta of log.entities) {
+      if (!meta.isDrone && meta.hullId === 'striker' && meta.specialId === 'cloaking_device') {
+        cloakingStrikerCount++;
+      }
+    }
+    const useHeroForCloakedStrikers = cloakingStrikerCount <= 28;
+
+    for (let i = 0; i < log.entities.length; i++) {
+      const meta = log.entities[i];
+      const shouldInstance =
+        meta.isDrone ||
+        (meta.hullId === 'striker' &&
+          !(useHeroForCloakedStrikers && meta.specialId === 'cloaking_device'));
+
+      if (shouldInstance) {
+        const kind: 'drone' | 'striker' = meta.isDrone ? 'drone' : 'striker';
+        const key = `${meta.factionId}:${meta.side}:${kind}`;
+        let bucket = instancedBuckets.get(key);
+        if (!bucket) {
+          bucket = { factionId: meta.factionId, side: meta.side, kind, indices: [] };
+          instancedBuckets.set(key, bucket);
+        }
+        bucket.indices.push(i);
+      } else {
+        const group = this.shipFactory.createHeroShip(meta.factionId, meta.hullId, meta.side);
+        const materials = this.shipFactory.getMaterials(meta.factionId, meta.side);
+        const primaryMesh = group.getObjectByName('hull_primary') as THREE.Mesh;
+        const secondaryMesh = group.getObjectByName('hull_secondary') as THREE.Mesh;
+        const emissiveMesh = group.getObjectByName('hull_emissive') as THREE.Mesh;
+        const shieldMesh = group.getObjectByName('shield_bubble') as THREE.Mesh;
+        group.visible = false;
+        this.fleetGroup.add(group);
+        this.heroBindings.push({
+          entityIndex: i,
+          group,
+          primaryMesh,
+          secondaryMesh,
+          emissiveMesh,
+          shieldMesh,
+          materials,
+          lastMode: 'normal',
+        });
+      }
+    }
+
+    for (const bucket of instancedBuckets.values()) {
+      const mesh = this.shipFactory.createInstancedBatch(
+        bucket.factionId,
+        bucket.kind,
+        bucket.side,
+        bucket.indices.length,
+      );
+      this.fleetGroup.add(mesh);
+      this.instancedBatches.push({
+        mesh,
+        entityIndices: bucket.indices,
+        factionId: bucket.factionId,
+        side: bucket.side,
+      });
+    }
+
+    // Evaluate frame 0 immediately so the battle renders crisp on load
+    this.evaluateAtTime(0, 0, true);
+    this.renderScene();
+    this.emitFrameUpdate();
+  }
+
+  private clearBattleScene(): void {
+    for (const h of this.heroBindings) {
+      this.fleetGroup.remove(h.group);
+      // Dispose cloned per-ship shield material (shared geometries/materials live in ShipGeometryFactory)
+      (h.shieldMesh.material as THREE.Material).dispose();
+    }
+    this.heroBindings = [];
+
+    for (const b of this.instancedBatches) {
+      this.fleetGroup.remove(b.mesh);
+      b.mesh.dispose();
+    }
+    this.instancedBatches = [];
+
+    this.liveStates = [];
+    this.vfx.reset();
+  }
+
+  public play(): void {
+    if (!this.log) return;
+    if (this.timeSec >= this.log.duration - 0.05) {
+      this.timeSec = 0;
+      this.lastEventCursorTime = -0.001;
+      this.lastShotId = null;
+    }
+    this.playing = true;
+    this.emitFrameUpdate();
+  }
+
+  public pause(): void {
+    this.playing = false;
+    this.emitFrameUpdate();
+  }
+
+  public seek(timeSec: number): void {
+    if (!this.log) return;
+    const clamped = clamp(timeSec, 0, this.log.duration);
+    this.timeSec = clamped;
+    this.lastEventCursorTime = clamped;
+    this.lastShotId = null;
+    this.evaluateAtTime(clamped, 0, true);
+    this.renderScene();
+    this.emitFrameUpdate();
+  }
+
+  public setSpeed(mult: number): void {
+    this.speed = clamp(mult, 0.1, 8.0);
+  }
+
+  public setCameraMode(mode: 'cinematic' | 'free'): void {
+    if (this.cameraMode === mode) return;
+    this.cameraMode = mode;
+
+    if (mode === 'free') {
+      // Seamlessly initialize free orbit parameters from current cinematic camera pose
+      this.freeTarget.copy(this.camCurrentTarget);
+      const offset = this.tmpVec.subVectors(this.camera.position, this.freeTarget);
+      this.freeDistance = clamp(offset.length(), 14, 950);
+      this.freeYaw = Math.atan2(offset.x, offset.z);
+      this.freePitch = clamp(
+        Math.asin(clamp(offset.y / Math.max(0.01, this.freeDistance), -0.99, 0.99)),
+        -1.42,
+        1.42,
+      );
+    } else {
+      this.lastShotId = null;
+    }
+  }
+
+  public setQuality(q: GraphicsQuality): void {
+    if (this.quality === q) return;
+    this.quality = q;
+
+    const dprCap = q === 'low' ? 1 : q === 'medium' ? 1.5 : 2;
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, dprCap));
+    this.vfx.setQuality(q);
+    this.initPostProcessing();
+
+    if (this.log) {
+      this.environment.build(this.scene, this.renderer, this.log.setup, this.quality);
+    }
+  }
+
+  public focusEntity(entityId: string | null): void {
+    this.focusEntityId = entityId;
+    if (entityId && this.cameraMode === 'free') {
+      const idx = this.entityIdToIndex.get(entityId);
+      if (idx !== undefined && this.liveStates[idx]) {
+        const st = this.liveStates[idx];
+        this.freeTarget.copy(st.alive ? st.pos : st.lastAlivePos);
+        const meta = this.log?.entities[idx];
+        if (meta) {
+          this.freeDistance = clamp(Math.max(24, meta.radius * 5.2), 18, 280);
+        }
+      }
+    }
+  }
+
+  public setSelectedEntity(entityId: string | null): void {
+    this.selectedEntityId = entityId;
+    this.updateSelectionReticle(this.timeSec);
+    if (!this.playing && this.log) {
+      this.renderScene();
+      this.emitFrameUpdate();
+    }
+  }
+
+  public pickShipAt(clientX: number, clientY: number): string | null {
+    if (!this.log || this.liveStates.length === 0) return null;
+
+    const rect = this.renderer.domElement.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return null;
+
+    const localX = clientX - rect.left;
+    const localY = clientY - rect.top;
+    if (localX < 0 || localY < 0 || localX > rect.width || localY > rect.height) {
+      return null;
+    }
+
+    // 1. Bounding-sphere raycasting in 3D world space
+    this.tmpNdc.set((localX / rect.width) * 2 - 1, -(localY / rect.height) * 2 + 1);
+    this.tmpRaycaster.setFromCamera(this.tmpNdc, this.camera);
+    const ray = this.tmpRaycaster.ray;
+
+    let rayBestNonDroneId: string | null = null;
+    let rayBestNonDroneDist = Infinity;
+    let rayBestDroneId: string | null = null;
+    let rayBestDroneDist = Infinity;
+
+    // 2. Nearest projected screen-space marker snap within 30px
+    let snapBestId: string | null = null;
+    let snapBestScore = Infinity;
+
+    this.camera.getWorldDirection(this.tmpCamForward);
+
+    for (let i = 0; i < this.log.entities.length; i++) {
+      const meta = this.log.entities[i];
+      const st = this.liveStates[i];
+      const selectable =
+        st.alive ||
+        (meta.deathTime !== null &&
+          this.timeSec >= meta.deathTime &&
+          this.timeSec - meta.deathTime <= RECENT_DEATH_MARKER_WINDOW);
+      if (!selectable) continue;
+
+      const worldPos = st.alive ? st.pos : st.lastAlivePos;
+
+      // Check in front of camera
+      this.tmpVec.subVectors(worldPos, this.camera.position);
+      const forwardDot = this.tmpVec.dot(this.tmpCamForward);
+      if (forwardDot <= 0.5) continue;
+
+      // Bounding sphere ray test
+      const pickRadius = Math.max(
+        getShipBoundingRadius(meta.hullId, meta.isDrone) * 1.45,
+        meta.isDrone ? 2.8 : 4.6,
+      );
+      this.tmpSphere.set(worldPos, pickRadius);
+      if (ray.intersectSphere(this.tmpSphere, this.tmpHitPoint)) {
+        const hitDist = this.camera.position.distanceTo(this.tmpHitPoint);
+        if (!meta.isDrone) {
+          if (hitDist < rayBestNonDroneDist) {
+            rayBestNonDroneDist = hitDist;
+            rayBestNonDroneId = meta.id;
+          }
+        } else if (hitDist < rayBestDroneDist) {
+          rayBestDroneDist = hitDist;
+          rayBestDroneId = meta.id;
+        }
+      }
+
+      // Projected screen-space distance test (30px snap radius)
+      this.tmpVec2.copy(worldPos).project(this.camera);
+      if (this.tmpVec2.z >= -1 && this.tmpVec2.z <= 1) {
+        const sx = (this.tmpVec2.x * 0.5 + 0.5) * rect.width;
+        const sy = (-this.tmpVec2.y * 0.5 + 0.5) * rect.height;
+        const pxDist = Math.hypot(sx - localX, sy - localY);
+        if (pxDist <= PICK_SNAP_RADIUS_PX) {
+          // Slight preference for non-drone capital/line ships when clustered with drones
+          const score = pxDist + (meta.isDrone ? 6.0 : 0);
+          if (score < snapBestScore) {
+            snapBestScore = score;
+            snapBestId = meta.id;
+          }
+        }
+      }
+    }
+
+    if (rayBestNonDroneId) return rayBestNonDroneId;
+    if (snapBestId) return snapBestId;
+    return rayBestDroneId;
+  }
+
+  public exportClipWebM(onProgress?: (pct: number) => void): Promise<Blob> {
+    if (!this.log) {
+      return Promise.reject(new Error('No battle loaded to export.'));
+    }
+    if (this.activeExport) {
+      return Promise.reject(new Error('A video export is already in progress.'));
+    }
+    if (typeof MediaRecorder === 'undefined') {
+      return Promise.reject(new Error('MediaRecorder is not supported in this browser.'));
+    }
+    const canvas = this.renderer.domElement;
+    if (typeof canvas.captureStream !== 'function') {
+      return Promise.reject(new Error('canvas.captureStream is not supported in this browser.'));
+    }
+
+    const mimeCandidates = [
+      'video/webm;codecs=vp9',
+      'video/webm;codecs=vp8',
+      'video/webm',
+    ];
+    const mimeType =
+      mimeCandidates.find((m) => MediaRecorder.isTypeSupported(m)) ?? 'video/webm';
+
+    return new Promise<Blob>((resolve, reject) => {
+      try {
+        const stream = canvas.captureStream(30);
+        const recorder = new MediaRecorder(stream, {
+          mimeType,
+          videoBitsPerSecond: 6_000_000,
+        });
+
+        const job: ExportJob = {
+          recorder,
+          chunks: [],
+          mimeType,
+          resolve,
+          reject,
+          onProgress,
+          prevPlaying: this.playing,
+          prevTime: this.timeSec,
+          prevSpeed: this.speed,
+          prevMode: this.cameraMode,
+        };
+
+        recorder.ondataavailable = (ev: BlobEvent) => {
+          if (ev.data && ev.data.size > 0) {
+            job.chunks.push(ev.data);
+          }
+        };
+
+        recorder.onerror = () => {
+          this.finishExport(new Error('WebM MediaRecorder encountered an error.'));
+        };
+
+        recorder.onstop = () => {
+          const blob = new Blob(job.chunks, { type: job.mimeType });
+          const currentJob = this.activeExport;
+          this.activeExport = null;
+          if (currentJob) {
+            this.cameraMode = currentJob.prevMode;
+            this.speed = currentJob.prevSpeed;
+            this.playing = currentJob.prevPlaying;
+            this.seek(currentJob.prevTime);
+            currentJob.onProgress?.(100);
+            currentJob.resolve(blob);
+          }
+        };
+
+        this.activeExport = job;
+        this.cameraMode = 'cinematic';
+        this.focusEntityId = null;
+        this.speed = 1.0;
+        this.timeSec = 0;
+        this.lastEventCursorTime = -0.001;
+        this.lastShotId = null;
+        this.playing = true;
+
+        this.evaluateAtTime(0, 0, true);
+        this.renderScene();
+        onProgress?.(0);
+        recorder.start(250);
+      } catch (err) {
+        this.activeExport = null;
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
+  }
+
+  private finishExport(error?: Error): void {
+    const job = this.activeExport;
+    if (!job) return;
+    if (error) {
+      this.activeExport = null;
+      try {
+        if (job.recorder.state !== 'inactive') {
+          job.recorder.stop();
+        }
+      } catch {
+        // Ignore stop errors during abort
+      }
+      this.cameraMode = job.prevMode;
+      this.speed = job.prevSpeed;
+      this.playing = job.prevPlaying;
+      this.seek(job.prevTime);
+      job.reject(error);
+      return;
+    }
+
+    if (job.recorder.state !== 'inactive') {
+      job.recorder.stop();
+    }
+  }
+
+  private tickLoop(timestamp: number): void {
+    if (this.disposed) return;
+
+    const rawDt = Math.min(0.06, Math.max(0.001, (timestamp - this.lastRafTimestamp) / 1000));
+    this.lastRafTimestamp = timestamp;
+
+    if (this.log) {
+      const currentShot = this.getActiveShot(this.timeSec);
+
+      if (this.playing) {
+        const prevTime = this.timeSec;
+        // Apply cinematic slow-mo automatically when playing at 1x speed in cinematic mode
+        const slowMo =
+          this.cameraMode === 'cinematic' &&
+          Math.abs(this.speed - 1.0) < 0.01 &&
+          currentShot &&
+          currentShot.slowMoFactor < 1.0
+            ? clamp(currentShot.slowMoFactor, 0.18, 1.0)
+            : 1.0;
+
+        this.timeSec = Math.min(this.log.duration, this.timeSec + rawDt * this.speed * slowMo);
+
+        this.emitNewBattleEvents(prevTime, this.timeSec);
+
+        if (this.activeExport) {
+          const pct =
+            this.log.duration > 0
+              ? Math.min(99, Math.round((this.timeSec / this.log.duration) * 100))
+              : 100;
+          this.activeExport.onProgress?.(pct);
+        }
+
+        if (this.timeSec >= this.log.duration) {
+          this.playing = false;
+          if (this.activeExport) {
+            this.evaluateAtTime(this.timeSec, rawDt, false);
+            this.renderScene();
+            this.emitFrameUpdate();
+            this.finishExport();
+            this.rafId = requestAnimationFrame((ts) => this.tickLoop(ts));
+            return;
+          }
+        }
+      }
+
+      this.evaluateAtTime(this.timeSec, rawDt, false);
+      this.renderScene();
+      this.emitFrameUpdate();
+    } else {
+      this.renderScene();
+    }
+
+    this.rafId = requestAnimationFrame((ts) => this.tickLoop(ts));
+  }
+
+  private emitNewBattleEvents(prevTime: number, nextTime: number): void {
+    if (!this.log || !this.callbacks.onBattleEvents) return;
+    if (nextTime <= this.lastEventCursorTime) return;
+
+    const fromTime = Math.max(prevTime, this.lastEventCursorTime);
+    const events = this.log.events;
+    const triggered: BattleEvent[] = [];
+
+    // Binary search for first event > fromTime
+    let lo = 0;
+    let hi = events.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (events[mid].time <= fromTime) {
+        lo = mid + 1;
+      } else {
+        hi = mid;
+      }
+    }
+
+    for (let i = lo; i < events.length; i++) {
+      if (events[i].time > nextTime) break;
+      triggered.push(events[i]);
+    }
+
+    this.lastEventCursorTime = nextTime;
+    if (triggered.length > 0) {
+      this.callbacks.onBattleEvents(triggered);
+    }
+  }
+
+  private evaluateAtTime(t: number, dt: number, snapCamera: boolean): void {
+    if (!this.log) return;
+
+    this.interpolateSnapshots(t);
+    this.syncShipVisuals(t);
+    this.updateSelectionReticle(t);
+    this.environment.update(t);
+
+    this.vfx.update(t, (entityId, out) => {
+      const idx = this.entityIdToIndex.get(entityId);
+      if (idx === undefined) return false;
+      const st = this.liveStates[idx];
+      if (!st || !st.hasSeenAlive) return false;
+      out.copy(st.alive ? st.pos : st.lastAlivePos);
+      return true;
+    });
+
+    this.updateCamera(t, dt, snapCamera);
+  }
+
+  private interpolateSnapshots(t: number): void {
+    const log = this.log;
+    if (!log || log.snapshots.length === 0) return;
+
+    const snaps = log.snapshots;
+    let idxA = 0;
+    let idxB = 0;
+
+    if (t <= snaps[0].time) {
+      idxA = 0;
+      idxB = 0;
+    } else if (t >= snaps[snaps.length - 1].time) {
+      idxA = snaps.length - 1;
+      idxB = snaps.length - 1;
+    } else {
+      let lo = 0;
+      let hi = snaps.length - 1;
+      while (lo + 1 < hi) {
+        const mid = (lo + hi) >>> 1;
+        if (snaps[mid].time <= t) {
+          lo = mid;
+        } else {
+          hi = mid;
+        }
+      }
+      idxA = lo;
+      idxB = hi;
+    }
+
+    const snapA = snaps[idxA];
+    const snapB = snaps[idxB];
+    const span = snapB.time - snapA.time;
+    const alpha = span > 1e-5 ? clamp((t - snapA.time) / span, 0, 1) : 0;
+
+    const count = log.entities.length;
+    for (let i = 0; i < count; i++) {
+      const meta = log.entities[i];
+      const live = this.liveStates[i];
+      const fA = this.getFrameForEntity(snapA.entities, i);
+      const fB = this.getFrameForEntity(snapB.entities, i);
+
+      if (!fA && !fB) {
+        live.alive = false;
+        live.visible = false;
+        continue;
+      }
+
+      const a = fA ?? fB!;
+      const b = fB ?? fA!;
+
+      const spawned = t >= meta.spawnTime;
+      const dead = meta.deathTime !== null && t >= meta.deathTime;
+      const isAlive = spawned && !dead && (alpha < 0.5 ? a.alive : b.alive);
+
+      this.tmpPosA.set(a.x, a.y, a.z);
+      this.tmpPosB.set(b.x, b.y, b.z);
+      live.pos.lerpVectors(this.tmpPosA, this.tmpPosB, alpha);
+
+      // Interpolate orientation quaternion (or orient along velocity if quaternion is degenerate)
+      this.tmpQuatA.set(a.qx, a.qy, a.qz, a.qw);
+      this.tmpQuatB.set(b.qx, b.qy, b.qz, b.qw);
+      if (this.tmpQuatA.lengthSq() > 1e-4 && this.tmpQuatB.lengthSq() > 1e-4) {
+        this.tmpQuatA.normalize();
+        this.tmpQuatB.normalize();
+        live.quat.slerpQuaternions(this.tmpQuatA, this.tmpQuatB, alpha);
+      } else {
+        this.tmpVec.subVectors(this.tmpPosB, this.tmpPosA);
+        if (this.tmpVec.lengthSq() > 1e-4) {
+          this.tmpVec.normalize();
+          live.quat.setFromUnitVectors(new THREE.Vector3(0, 0, 1), this.tmpVec);
+        }
+      }
+
+      live.hp = a.hp + (b.hp - a.hp) * alpha;
+      live.shield = a.shield + (b.shield - a.shield) * alpha;
+      live.targetId = alpha < 0.5 ? a.targetId : b.targetId;
+      live.cloaked = alpha < 0.5 ? a.cloaked : b.cloaked;
+      live.hacked = alpha < 0.5 ? a.hacked : b.hacked;
+      live.alive = isAlive;
+
+      if (isAlive) {
+        live.lastAlivePos.copy(live.pos);
+        live.hasSeenAlive = true;
+      } else if (!live.hasSeenAlive) {
+        live.lastAlivePos.copy(live.pos);
+      }
+
+      // Brief 0.16s shrink-out flash right at deathTime before hiding
+      const inDeathFade =
+        meta.deathTime !== null && t >= meta.deathTime && t <= meta.deathTime + 0.16;
+      live.visible = isAlive || inDeathFade;
+    }
+  }
+
+  private getFrameForEntity(
+    frames: EntityFrameState[],
+    entityIndex: number,
+  ): EntityFrameState | undefined {
+    const direct = frames[entityIndex];
+    if (direct && direct.entityIndex === entityIndex) {
+      return direct;
+    }
+    for (let i = 0; i < frames.length; i++) {
+      if (frames[i].entityIndex === entityIndex) {
+        return frames[i];
+      }
+    }
+    return undefined;
+  }
+
+  private syncShipVisuals(t: number): void {
+    const log = this.log;
+    if (!log) return;
+
+    // 1. Update Hero Ships
+    for (const h of this.heroBindings) {
+      const meta = log.entities[h.entityIndex];
+      const live = this.liveStates[h.entityIndex];
+
+      if (!live.visible) {
+        h.group.visible = false;
+        continue;
+      }
+
+      h.group.visible = true;
+      h.group.position.copy(live.pos);
+      h.group.quaternion.copy(live.quat);
+
+      // Warp-in stretch & death collapse
+      const warpAge = t - meta.spawnTime;
+      if (warpAge >= 0 && warpAge < 0.45) {
+        const wu = warpAge / 0.45;
+        const ease = 1 - Math.pow(1 - wu, 3);
+        h.group.scale.set(0.45 + 0.55 * ease, 0.45 + 0.55 * ease, 3.0 - 2.0 * ease);
+      } else if (meta.deathTime !== null && t >= meta.deathTime) {
+        const du = clamp((t - meta.deathTime) / 0.16, 0, 1);
+        const s = Math.max(0.01, 1 - du);
+        h.group.scale.setScalar(s);
+      } else {
+        h.group.scale.setScalar(1);
+      }
+
+      // Cloaked / Hacked material mode
+      const hackFlicker = live.hacked && Math.sin(t * 38 + h.entityIndex) > 0;
+      const desiredMode: 'normal' | 'cloaked' | 'hacked' = live.cloaked
+        ? 'cloaked'
+        : hackFlicker
+          ? 'hacked'
+          : 'normal';
+
+      if (desiredMode !== h.lastMode) {
+        h.lastMode = desiredMode;
+        if (desiredMode === 'cloaked') {
+          h.primaryMesh.material = h.materials.cloaked;
+          h.secondaryMesh.material = h.materials.cloaked;
+          h.emissiveMesh.material = h.materials.cloaked;
+        } else if (desiredMode === 'hacked') {
+          h.primaryMesh.material = h.materials.hacked;
+          h.secondaryMesh.material = h.materials.secondary;
+          h.emissiveMesh.material = h.materials.hacked;
+        } else {
+          h.primaryMesh.material = h.materials.primary;
+          h.secondaryMesh.material = h.materials.secondary;
+          h.emissiveMesh.material = h.materials.emissive;
+        }
+      }
+
+      // Shield hit bubble flash
+      const shieldGlow = this.getRecentShieldFlash(meta.id, t);
+      const shieldMat = h.shieldMesh.material as THREE.MeshBasicMaterial;
+      if (shieldGlow > 0.01 && live.shield > 0) {
+        h.shieldMesh.visible = true;
+        shieldMat.opacity = shieldGlow * 0.42;
+      } else {
+        h.shieldMesh.visible = false;
+      }
+    }
+
+    // 2. Update InstancedMesh Batches (Drones & Strikers)
+    for (const batch of this.instancedBatches) {
+      const indices = batch.entityIndices;
+      for (let slot = 0; slot < indices.length; slot++) {
+        const entityIndex = indices[slot];
+        const meta = log.entities[entityIndex];
+        const live = this.liveStates[entityIndex];
+
+        if (!live.visible) {
+          batch.mesh.setMatrixAt(slot, this.zeroMatrix);
+          continue;
+        }
+
+        const warpAge = t - meta.spawnTime;
+        if (warpAge >= 0 && warpAge < 0.4) {
+          const wu = warpAge / 0.4;
+          const ease = 1 - Math.pow(1 - wu, 3);
+          this.tmpScale.set(0.5 + 0.5 * ease, 0.5 + 0.5 * ease, 2.8 - 1.8 * ease);
+        } else if (meta.deathTime !== null && t >= meta.deathTime) {
+          const s = Math.max(0.01, 1 - clamp((t - meta.deathTime) / 0.16, 0, 1));
+          this.tmpScale.setScalar(s);
+        } else {
+          this.tmpScale.set(1, 1, 1);
+        }
+
+        this.tmpMat.compose(live.pos, live.quat, this.tmpScale);
+        batch.mesh.setMatrixAt(slot, this.tmpMat);
+
+        if (live.cloaked) {
+          this.tmpColor.setRGB(0.28, 0.65, 0.85);
+        } else if (live.hacked && Math.sin(t * 42 + entityIndex) > 0) {
+          this.tmpColor.setRGB(0.25, 1.8, 1.6);
+        } else {
+          this.tmpColor.setRGB(1, 1, 1);
+        }
+        batch.mesh.setColorAt(slot, this.tmpColor);
+      }
+
+      batch.mesh.instanceMatrix.needsUpdate = true;
+      if (batch.mesh.instanceColor) {
+        batch.mesh.instanceColor.needsUpdate = true;
+      }
+    }
+  }
+
+  private getRecentShieldFlash(entityId: string, t: number): number {
+    const times = this.shieldHitTimes.get(entityId);
+    if (!times || times.length === 0) return 0;
+
+    // Binary search last hit <= t
+    let lo = 0;
+    let hi = times.length - 1;
+    let best = -1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >>> 1;
+      if (times[mid] <= t) {
+        best = mid;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    if (best < 0) return 0;
+    const age = t - times[best];
+    if (age < 0 || age > 0.36) return 0;
+    return 1 - age / 0.36;
+  }
+
+  private updateSelectionReticle(t: number): void {
+    if (!this.log || !this.selectedEntityId) {
+      this.selectionReticle.visible = false;
+      return;
+    }
+
+    const idx = this.entityIdToIndex.get(this.selectedEntityId);
+    if (idx === undefined) {
+      this.selectionReticle.visible = false;
+      return;
+    }
+
+    const meta = this.log.entities[idx];
+    const st = this.liveStates[idx];
+    if (!st.hasSeenAlive) {
+      this.selectionReticle.visible = false;
+      return;
+    }
+
+    this.selectionReticle.visible = true;
+    this.selectionReticle.position.copy(st.alive ? st.pos : st.lastAlivePos);
+    const baseR = Math.max(2.2, getShipBoundingRadius(meta.hullId, meta.isDrone) * 1.32);
+    const pulse = 1 + 0.06 * Math.sin(t * 5.2);
+    this.selectionReticle.scale.setScalar(baseR * pulse);
+    this.selectionReticle.rotation.y = t * 0.9;
+    this.selectionReticle.rotation.z = Math.sin(t * 0.7) * 0.28;
+  }
+
+  private getActiveShot(t: number): CameraShot | null {
+    if (!this.script || this.script.shots.length === 0) return null;
+    const shots = this.script.shots;
+    for (let i = 0; i < shots.length; i++) {
+      const s = shots[i];
+      if (t >= s.startTime && t <= s.endTime) {
+        return s;
+      }
+    }
+    return t < shots[0].startTime ? shots[0] : shots[shots.length - 1];
+  }
+
+  private updateCamera(t: number, dt: number, forceSnap: boolean): void {
+    if (this.cameraMode === 'free') {
+      this.updateFreeCamera(dt);
+      return;
+    }
+
+    // Focused ship override in cinematic mode (when user clicks Focus in Battle Scan)
+    if (this.focusEntityId && this.log) {
+      const idx = this.entityIdToIndex.get(this.focusEntityId);
+      if (idx !== undefined) {
+        const meta = this.log.entities[idx];
+        const st = this.liveStates[idx];
+        const pos = st.alive ? st.pos : st.lastAlivePos;
+        const dist = Math.max(20, meta.radius * 4.6);
+        const angle = t * 0.28;
+        this.camDesiredTarget.copy(pos);
+        this.camDesiredPos.set(
+          pos.x + Math.cos(angle) * dist,
+          pos.y + dist * 0.36,
+          pos.z + Math.sin(angle) * dist,
+        );
+        const damp = forceSnap || dt <= 0 ? 1 : 1 - Math.exp(-5.0 * dt);
+        this.camCurrentTarget.lerp(this.camDesiredTarget, damp);
+        this.camCurrentPos.lerp(this.camDesiredPos, damp);
+        this.camera.position.copy(this.camCurrentPos);
+        this.camera.lookAt(this.camCurrentTarget);
+        return;
+      }
+    }
+
+    const shot = this.getActiveShot(t);
+    if (!shot) return;
+
+    const isCut = forceSnap || shot.id !== this.lastShotId;
+    this.lastShotId = shot.id;
+
+    // Resolve primary focus target
+    let hasFocus = false;
+    if (shot.focusEntityId) {
+      const idx = this.entityIdToIndex.get(shot.focusEntityId);
+      if (idx !== undefined && this.liveStates[idx]?.hasSeenAlive) {
+        const st = this.liveStates[idx];
+        this.camDesiredTarget.copy(st.alive ? st.pos : st.lastAlivePos);
+        hasFocus = true;
+      }
+    }
+    if (!hasFocus) {
+      if (shot.anchorPos) {
+        this.camDesiredTarget.set(shot.anchorPos[0], shot.anchorPos[1], shot.anchorPos[2]);
+      } else {
+        this.camDesiredTarget.set(0, 0, 0);
+      }
+    }
+
+    // Subtle framing pull toward secondary target (e.g., duel framing)
+    if (shot.secondaryEntityId) {
+      const secIdx = this.entityIdToIndex.get(shot.secondaryEntityId);
+      if (secIdx !== undefined && this.liveStates[secIdx]?.hasSeenAlive) {
+        const secSt = this.liveStates[secIdx];
+        this.tmpVec.copy(secSt.alive ? secSt.pos : secSt.lastAlivePos);
+        if (this.tmpVec.distanceTo(this.camDesiredTarget) < 190) {
+          this.camDesiredTarget.lerp(this.tmpVec, 0.24);
+        }
+      }
+    }
+
+    // Shot progress [0..1] for organic Hollywood camera choreography
+    const shotDur = Math.max(0.25, shot.endTime - shot.startTime);
+    const u = clamp((t - shot.startTime) / shotDur, 0, 1);
+
+    let ox = shot.offset[0];
+    let oy = shot.offset[1];
+    let oz = shot.offset[2];
+
+    switch (shot.shotType) {
+      case 'establishing': {
+        const sweep = (u - 0.5) * 0.34;
+        const cos = Math.cos(sweep);
+        const sin = Math.sin(sweep);
+        const rx = ox * cos - oz * sin;
+        const rz = ox * sin + oz * cos;
+        ox = rx * (1 - u * 0.12);
+        oy = oy * (1 - u * 0.14);
+        oz = rz * (1 - u * 0.12);
+        break;
+      }
+      case 'aftermath_orbit': {
+        const orbit = u * Math.PI * 0.72;
+        const cos = Math.cos(orbit);
+        const sin = Math.sin(orbit);
+        const rx = ox * cos - oz * sin;
+        const rz = ox * sin + oz * cos;
+        ox = rx;
+        oz = rz;
+        oy = oy * (0.9 + 0.15 * Math.sin(u * Math.PI));
+        break;
+      }
+      case 'slowmo_kill': {
+        const orbit = (u - 0.5) * 0.42;
+        const cos = Math.cos(orbit);
+        const sin = Math.sin(orbit);
+        const zoom = 1.08 - u * 0.22;
+        const rx = (ox * cos - oz * sin) * zoom;
+        const rz = (ox * sin + oz * cos) * zoom;
+        ox = rx;
+        oy = oy * (0.95 - u * 0.12);
+        oz = rz;
+        break;
+      }
+      case 'hero_dreadnaught': {
+        const arc = (u - 0.5) * 0.38;
+        const cos = Math.cos(arc);
+        const sin = Math.sin(arc);
+        const rx = ox * cos - oz * sin;
+        const rz = ox * sin + oz * cos;
+        ox = rx;
+        oz = rz;
+        oy = oy + Math.sin(u * Math.PI) * 5.0;
+        break;
+      }
+      case 'dogfight_chase': {
+        const drift = Math.sin(u * Math.PI * 1.2) * 0.26;
+        const cos = Math.cos(drift);
+        const sin = Math.sin(drift);
+        const rx = ox * cos - oz * sin;
+        const rz = ox * sin + oz * cos;
+        ox = rx;
+        oz = rz;
+        break;
+      }
+      case 'tracking':
+      default: {
+        const pan = (u - 0.5) * 0.22;
+        const cos = Math.cos(pan);
+        const sin = Math.sin(pan);
+        const rx = ox * cos - oz * sin;
+        const rz = ox * sin + oz * cos;
+        ox = rx;
+        oz = rz;
+        break;
+      }
+    }
+
+    this.camDesiredPos.set(
+      this.camDesiredTarget.x + ox,
+      this.camDesiredTarget.y + oy,
+      this.camDesiredTarget.z + oz,
+    );
+
+    // Subtle cinematic shockwave camera shake when a capital ship explodes
+    const shakeAmp = this.getCapitalExplosionShake(t);
+    if (shakeAmp > 0.001) {
+      this.camDesiredPos.x += Math.sin(t * 53) * shakeAmp;
+      this.camDesiredPos.y += Math.cos(t * 47) * shakeAmp * 0.8;
+      this.camDesiredPos.z += Math.sin(t * 61) * shakeAmp * 0.6;
+    }
+
+    const desiredFov = clamp(shot.fov || 50, 32, 75);
+
+    if (isCut || dt <= 0) {
+      this.camCurrentPos.copy(this.camDesiredPos);
+      this.camCurrentTarget.copy(this.camDesiredTarget);
+      if (Math.abs(this.camera.fov - desiredFov) > 0.05) {
+        this.camera.fov = desiredFov;
+        this.camera.updateProjectionMatrix();
+      }
+    } else {
+      const damp = 1 - Math.exp(-5.5 * dt);
+      this.camCurrentPos.lerp(this.camDesiredPos, damp);
+      this.camCurrentTarget.lerp(this.camDesiredTarget, damp);
+      if (Math.abs(this.camera.fov - desiredFov) > 0.05) {
+        this.camera.fov += (desiredFov - this.camera.fov) * damp;
+        this.camera.updateProjectionMatrix();
+      }
+    }
+
+    this.camera.position.copy(this.camCurrentPos);
+    this.camera.lookAt(this.camCurrentTarget);
+  }
+
+  private getCapitalExplosionShake(t: number): number {
+    let amp = 0;
+    for (let i = 0; i < this.capitalDeathTimes.length; i++) {
+      const age = t - this.capitalDeathTimes[i];
+      if (age >= 0 && age < 0.85) {
+        const s = (1 - age / 0.85) * 1.45;
+        if (s > amp) amp = s;
+      }
+    }
+    return amp;
+  }
+
+  private updateFreeCamera(dt: number): void {
+    if (this.focusEntityId && this.log) {
+      const idx = this.entityIdToIndex.get(this.focusEntityId);
+      if (idx !== undefined && this.liveStates[idx]?.hasSeenAlive) {
+        const st = this.liveStates[idx];
+        const target = st.alive ? st.pos : st.lastAlivePos;
+        const damp = dt > 0 ? 1 - Math.exp(-8 * dt) : 1;
+        this.freeTarget.lerp(target, damp);
+      }
+    }
+
+    const cosPitch = Math.cos(this.freePitch);
+    this.camCurrentTarget.copy(this.freeTarget);
+    this.camCurrentPos.set(
+      this.freeTarget.x + this.freeDistance * cosPitch * Math.sin(this.freeYaw),
+      this.freeTarget.y + this.freeDistance * Math.sin(this.freePitch),
+      this.freeTarget.z + this.freeDistance * cosPitch * Math.cos(this.freeYaw),
+    );
+
+    if (Math.abs(this.camera.fov - 50) > 0.1) {
+      this.camera.fov += (50 - this.camera.fov) * 0.12;
+      this.camera.updateProjectionMatrix();
+    }
+
+    this.camera.position.copy(this.camCurrentPos);
+    this.camera.lookAt(this.camCurrentTarget);
+  }
+
+  private onPointerDown(e: PointerEvent): void {
+    if (this.cameraMode !== 'free') return;
+    this.lastPointerX = e.clientX;
+    this.lastPointerY = e.clientY;
+
+    if (e.button === 2 || e.button === 1 || (e.button === 0 && e.shiftKey)) {
+      this.dragMode = 'pan';
+      // Panning detaches from focused entity so user can roam freely
+      this.focusEntityId = null;
+    } else if (e.button === 0) {
+      this.dragMode = 'orbit';
+    }
+  }
+
+  private onPointerMove(e: PointerEvent): void {
+    if (this.cameraMode !== 'free' || this.dragMode === 'none') return;
+
+    const dx = e.clientX - this.lastPointerX;
+    const dy = e.clientY - this.lastPointerY;
+    this.lastPointerX = e.clientX;
+    this.lastPointerY = e.clientY;
+
+    if (this.dragMode === 'orbit') {
+      this.freeYaw -= dx * 0.0055;
+      this.freePitch = clamp(this.freePitch + dy * 0.0055, -1.42, 1.42);
+    } else if (this.dragMode === 'pan') {
+      const panScale = this.freeDistance * 0.0014;
+      this.camera.getWorldDirection(this.tmpCamForward);
+      this.tmpCamRight.crossVectors(this.tmpCamForward, this.camera.up).normalize();
+      this.tmpCamUp.crossVectors(this.tmpCamRight, this.tmpCamForward).normalize();
+      this.freeTarget.addScaledVector(this.tmpCamRight, -dx * panScale);
+      this.freeTarget.addScaledVector(this.tmpCamUp, dy * panScale);
+    }
+  }
+
+  private onPointerUp(_e: PointerEvent): void {
+    this.dragMode = 'none';
+  }
+
+  private onWheel(e: WheelEvent): void {
+    if (this.cameraMode !== 'free') return;
+    e.preventDefault();
+    const zoomFactor = Math.exp(e.deltaY * 0.0012);
+    this.freeDistance = clamp(this.freeDistance * zoomFactor, 12, 950);
+  }
+
+  private buildProjectedMarkers(): ProjectedShipMarker[] {
+    if (!this.log || this.liveStates.length === 0) return [];
+
+    this.camera.updateMatrixWorld();
+    this.camera.getWorldDirection(this.tmpCamForward);
+
+    const w = this.width;
+    const h = this.height;
+    const focalPx = (h * 0.5) / Math.tan(THREE.MathUtils.degToRad(this.camera.fov * 0.5));
+
+    const markers: ProjectedShipMarker[] = [];
+    const droneCandidates: Array<{ index: number; distSq: number }> = [];
+
+    const entities = this.log.entities;
+    for (let i = 0; i < entities.length; i++) {
+      const meta = entities[i];
+      const st = this.liveStates[i];
+      const isSelected = meta.id === this.selectedEntityId;
+      const recentlyDead =
+        meta.deathTime !== null &&
+        this.timeSec >= meta.deathTime &&
+        this.timeSec - meta.deathTime <= RECENT_DEATH_MARKER_WINDOW;
+
+      if (!st.alive && !recentlyDead && !isSelected) continue;
+      if (!st.hasSeenAlive && !isSelected) continue;
+
+      if (meta.isDrone && !isSelected) {
+        if (!st.alive) continue;
+        const dSq = this.camera.position.distanceToSquared(st.pos);
+        droneCandidates.push({ index: i, distSq: dSq });
+        continue;
+      }
+
+      markers.push(this.projectEntityMarker(meta, st, w, h, focalPx));
+    }
+
+    // Gracefully fill remaining budget up to MAX_PROJECTED_MARKERS with nearest alive drones
+    const remainingSlots = Math.max(0, MAX_PROJECTED_MARKERS - markers.length);
+    if (remainingSlots > 0 && droneCandidates.length > 0) {
+      if (droneCandidates.length > remainingSlots) {
+        droneCandidates.sort((a, b) => a.distSq - b.distSq);
+      }
+      const limit = Math.min(remainingSlots, droneCandidates.length);
+      for (let i = 0; i < limit; i++) {
+        const idx = droneCandidates[i].index;
+        markers.push(
+          this.projectEntityMarker(entities[idx], this.liveStates[idx], w, h, focalPx),
+        );
+      }
+    }
+
+    return markers;
+  }
+
+  private projectEntityMarker(
+    meta: BattleEntityMeta,
+    st: LiveEntityState,
+    width: number,
+    height: number,
+    focalPx: number,
+  ): ProjectedShipMarker {
+    const worldPos = st.alive ? st.pos : st.lastAlivePos;
+
+    this.tmpVec.subVectors(worldPos, this.camera.position);
+    const dist = this.tmpVec.length();
+    const inFront = this.tmpVec.dot(this.tmpCamForward) > 0.5;
+
+    this.tmpVec2.copy(worldPos).project(this.camera);
+    const inClip =
+      inFront &&
+      this.tmpVec2.z >= -1 &&
+      this.tmpVec2.z <= 1 &&
+      this.tmpVec2.x >= -1.15 &&
+      this.tmpVec2.x <= 1.15 &&
+      this.tmpVec2.y >= -1.15 &&
+      this.tmpVec2.y <= 1.15;
+
+    const screenX = (this.tmpVec2.x * 0.5 + 0.5) * width;
+    const screenY = (-this.tmpVec2.y * 0.5 + 0.5) * height;
+
+    const radius = getShipBoundingRadius(meta.hullId, meta.isDrone);
+    const boxSize = clamp(
+      (radius / Math.max(1, dist)) * focalPx * 2.2,
+      meta.isDrone ? 12 : 20,
+      138,
+    );
+
+    let targetScreenX: number | undefined;
+    let targetScreenY: number | undefined;
+    let targetEntityId: string | undefined;
+
+    if (st.alive && st.targetId) {
+      const tIdx = this.entityIdToIndex.get(st.targetId);
+      if (tIdx !== undefined && this.liveStates[tIdx]?.alive) {
+        const tPos = this.liveStates[tIdx].pos;
+        this.tmpVec.subVectors(tPos, this.camera.position);
+        if (this.tmpVec.dot(this.tmpCamForward) > 0.5) {
+          this.tmpVec2.copy(tPos).project(this.camera);
+          if (this.tmpVec2.z >= -1 && this.tmpVec2.z <= 1) {
+            targetScreenX = (this.tmpVec2.x * 0.5 + 0.5) * width;
+            targetScreenY = (-this.tmpVec2.y * 0.5 + 0.5) * height;
+            targetEntityId = st.targetId;
+          }
+        }
+      }
+    }
+
+    return {
+      entityId: meta.id,
+      side: meta.side,
+      blueprintName: meta.blueprintName,
+      hullId: meta.hullId,
+      isDrone: meta.isDrone,
+      screenX,
+      screenY,
+      boxSize,
+      visible: inClip,
+      alive: st.alive,
+      hpPct: meta.maxHp > 0 ? clamp(st.hp / meta.maxHp, 0, 1) : 0,
+      shieldPct: meta.maxShield > 0 ? clamp(st.shield / meta.maxShield, 0, 1) : 0,
+      cloaked: st.cloaked,
+      hacked: st.hacked,
+      targetScreenX,
+      targetScreenY,
+      targetEntityId,
+      damageDealt: meta.totalDamageDealt,
+      kills: meta.kills,
+    };
+  }
+
+  private emitFrameUpdate(): void {
+    if (!this.callbacks.onFrameUpdate) return;
+    const shot = this.getActiveShot(this.timeSec);
+    const markers = this.buildProjectedMarkers();
+    this.callbacks.onFrameUpdate(this.timeSec, this.playing, shot, markers);
+  }
+
+  private renderScene(): void {
+    if (this.composer && !this.postProcessingBroken && this.quality !== 'low') {
+      try {
+        this.composer.render();
+        return;
+      } catch {
+        this.postProcessingBroken = true;
+        this.disposeComposer();
+      }
+    }
+    this.renderer.render(this.scene, this.camera);
+  }
+
+  public dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+
+    if (this.activeExport) {
+      this.finishExport(new Error('Viewport disposed during video export.'));
+    }
+
+    if (this.rafId !== null) {
+      cancelAnimationFrame(this.rafId);
+      this.rafId = null;
+    }
+
+    this.resizeObserver.disconnect();
+
+    const canvas = this.renderer.domElement;
+    canvas.removeEventListener('pointerdown', this.handlePointerDownBound);
+    window.removeEventListener('pointermove', this.handlePointerMoveBound);
+    window.removeEventListener('pointerup', this.handlePointerUpBound);
+    canvas.removeEventListener('wheel', this.handleWheelBound);
+    canvas.removeEventListener('contextmenu', this.handleContextMenuBound);
+
+    this.clearBattleScene();
+    this.environment.dispose();
+    this.vfx.dispose();
+    this.shipFactory.dispose();
+    this.disposeComposer();
+
+    for (const d of this.selectionReticleDisposables) {
+      d.dispose();
+    }
+    this.selectionReticleDisposables.length = 0;
+
+    this.renderer.dispose();
+    if (canvas.parentElement === this.container) {
+      this.container.removeChild(canvas);
+    }
+  }
+}
