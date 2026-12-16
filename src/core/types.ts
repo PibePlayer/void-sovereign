@@ -278,6 +278,10 @@ export interface BattleEntityMeta {
   kills: number;
 }
 
+export type SubsystemId = 'engines' | 'weapons' | 'shields' | 'special';
+
+export type HitZone = 'bow' | 'aft' | 'port' | 'starboard' | 'dorsal' | 'ventral';
+
 export interface EntityFrameState {
   entityIndex: number;
   x: number;
@@ -293,6 +297,8 @@ export interface EntityFrameState {
   cloaked: boolean;
   hacked: boolean;
   alive: boolean;
+  /** Compact integrity percentages 0..100 for [engines, weapons, shields, special] (non-drones). */
+  subsystems?: [number, number, number, number];
 }
 
 export interface BattleSnapshot {
@@ -309,6 +315,9 @@ export type BattleEventType =
   | 'weapon_fire'
   | 'flak_burst'
   | 'shield_hit'
+  | 'hull_breach'
+  | 'module_damaged'
+  | 'module_destroyed'
   | 'ship_destroyed'
   | 'capital_destroyed'
   | 'battle_end';
@@ -325,6 +334,10 @@ export interface BattleEvent {
   damage?: number;
   side?: BattleSide;
   label?: string;
+  hitZone?: HitZone;
+  localHitOffset?: [number, number, number];
+  subsystem?: SubsystemId;
+  subsystemPct?: number;
 }
 
 export interface SideBattleStats {
@@ -415,6 +428,7 @@ export interface ProjectedShipMarker {
   targetEntityId?: string;
   damageDealt: number;
   kills: number;
+  subsystems?: [number, number, number, number];
 }
 
 export interface BattleReportSummary {

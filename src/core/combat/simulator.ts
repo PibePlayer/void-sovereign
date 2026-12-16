@@ -12,10 +12,12 @@ import {
   BattleStatsSummary,
   EntityFrameState,
   FleetUnitStack,
+  HitZone,
   HullClassTag,
   HullId,
   ShipBlueprint,
   SideBattleStats,
+  SubsystemId,
   WeaponId,
 } from '../types';
 
@@ -92,6 +94,11 @@ interface SimEntity {
   hackCooldownTimer: number;
   lastDamagedTime: number;
   lastShieldHitEventTime: number;
+  lastHullBreachEventTime: number;
+  subHp: [number, number, number, number];
+  subMaxHp: [number, number, number, number];
+  subDamagedEmitted: [boolean, boolean, boolean, boolean];
+  subDestroyedEmitted: [boolean, boolean, boolean, boolean];
   alive: boolean;
   active: boolean;
   orbitPhase: number;
@@ -313,7 +320,7 @@ function computeHitChance(targetEvasion: number, trackingBonus: number): number 
 }
 
 function makeFrameState(e: SimEntity): EntityFrameState {
-  return {
+  const frame: EntityFrameState = {
     entityIndex: e.index,
     x: round2(e.x),
     y: round2(e.y),
@@ -329,6 +336,112 @@ function makeFrameState(e: SimEntity): EntityFrameState {
     hacked: e.alive ? e.hacked : false,
     alive: e.alive && e.active,
   };
+  if (!e.meta.isDrone) {
+    if (!e.alive) {
+      frame.subsystems = [0, 0, 0, 0];
+    } else {
+      frame.subsystems = [
+        Math.round(clamp((e.subHp[0] / Math.max(1, e.subMaxHp[0])) * 100, 0, 100)),
+        Math.round(clamp((e.subHp[1] / Math.max(1, e.subMaxHp[1])) * 100, 0, 100)),
+        Math.round(clamp((e.subHp[2] / Math.max(1, e.subMaxHp[2])) * 100, 0, 100)),
+        Math.round(clamp((e.subHp[3] / Math.max(1, e.subMaxHp[3])) * 100, 0, 100)),
+      ];
+    }
+  }
+  return frame;
+}
+
+const SUBSYSTEM_IDS: readonly SubsystemId[] = ['engines', 'weapons', 'shields', 'special'];
+const SUBSYSTEM_LABELS: Record<SubsystemId, string> = {
+  engines: 'Engines',
+  weapons: 'Weapons',
+  shields: 'Shield Gen',
+  special: 'Special Pod',
+};
+
+function computeLocalHitInfo(
+  attacker: SimEntity,
+  target: SimEntity,
+  rng: Mulberry32,
+): { localHitOffset: [number, number, number]; hitZone: HitZone } {
+  let dx = attacker.x - target.x;
+  let dy = attacker.y - target.y;
+  let dz = attacker.z - target.z;
+  const len = Math.hypot(dx, dy, dz);
+  if (len > 1e-4) {
+    dx /= len;
+    dy /= len;
+    dz /= len;
+  } else {
+    dx = 0;
+    dy = 0;
+    dz = 1;
+  }
+
+  // Rotate world incoming dir into ship-local space using conjugate of target quaternion (-qx, -qy, -qz, qw)
+  const qx = -target.qx;
+  const qy = -target.qy;
+  const qz = -target.qz;
+  const qw = target.qw;
+
+  const tx = 2 * (qy * dz - qz * dy);
+  const ty = 2 * (qz * dx - qx * dz);
+  const tz = 2 * (qx * dy - qy * dx);
+
+  let lx = dx + qw * tx + (qy * tz - qz * ty);
+  let ly = dy + qw * ty + (qz * tx - qx * tz);
+  let lz = dz + qw * tz + (qx * ty - qy * tx);
+
+  lx += rng.range(-0.32, 0.32);
+  ly += rng.range(-0.28, 0.28);
+  lz += rng.range(-0.32, 0.32);
+
+  const lLen = Math.hypot(lx, ly, lz) || 1;
+  lx /= lLen;
+  ly /= lLen;
+  lz /= lLen;
+
+  const ax = Math.abs(lx);
+  const ay = Math.abs(ly);
+  const az = Math.abs(lz);
+
+  let hitZone: HitZone;
+  if (az >= ax && az >= ay) {
+    hitZone = lz >= 0 ? 'bow' : 'aft';
+  } else if (ax >= ay) {
+    hitZone = lx >= 0 ? 'starboard' : 'port';
+  } else {
+    hitZone = ly >= 0 ? 'dorsal' : 'ventral';
+  }
+
+  return {
+    localHitOffset: [round2(lx), round2(ly), round2(lz)],
+    hitZone,
+  };
+}
+
+function chooseSubsystemForZone(hitZone: HitZone, target: SimEntity, rng: Mulberry32): number {
+  const hasSpecial = target.meta.specialId !== 'none';
+  const hasShield = target.meta.maxShield > 0;
+  const r = rng.next();
+  switch (hitZone) {
+    case 'aft':
+      return r < 0.72 ? 0 : r < 0.88 ? 1 : hasSpecial ? 3 : 0;
+    case 'bow':
+      return r < 0.62 ? 1 : r < 0.84 && hasShield ? 2 : hasSpecial ? 3 : 1;
+    case 'port':
+    case 'starboard':
+      return r < 0.52 ? 1 : r < 0.76 ? 0 : hasShield ? 2 : 1;
+    case 'dorsal':
+      return r < 0.54 && hasShield ? 2 : r < 0.8 ? 1 : hasSpecial ? 3 : 2;
+    case 'ventral':
+      return r < 0.52 && hasSpecial ? 3 : r < 0.8 ? 0 : 1;
+  }
+}
+
+function getSubsystemFactor(e: SimEntity, idx: number): number {
+  if (e.meta.isDrone) return 1;
+  return clamp(e.subHp[idx] / Math.max(1, e.subMaxHp[idx]), 0, 1);
 }
 
 function spawnFleetEntities(
@@ -465,6 +578,21 @@ function spawnFleetEntities(
         hackCooldownTimer: special.hackCooldownSec > 0 ? rng.range(3.2, 6.2) : 0,
         lastDamagedTime: -999,
         lastShieldHitEventTime: -999,
+        lastHullBreachEventTime: -999,
+        subHp: [
+          round2(maxHp * 0.26),
+          round2(maxHp * 0.28),
+          round2(Math.max(16, maxHp * 0.22)),
+          round2(maxHp * 0.26),
+        ],
+        subMaxHp: [
+          round2(maxHp * 0.26),
+          round2(maxHp * 0.28),
+          round2(Math.max(16, maxHp * 0.22)),
+          round2(maxHp * 0.26),
+        ],
+        subDamagedEmitted: [false, false, false, false],
+        subDestroyedEmitted: [false, false, false, false],
         alive: true,
         active: true,
         orbitPhase: rng.range(0, Math.PI * 2),
@@ -741,12 +869,14 @@ export function simulateBattle(setup: BattleSetup): BattleLog {
     const targetSpecial = SPECIALS[target.meta.specialId];
 
     // Point Defense intercepts torpedoes and drones (and partially close striker fire)
-    if (targetSpecial.pointDefenseRate > 0) {
+    const specialFactor = getSubsystemFactor(target, 3);
+    if (targetSpecial.pointDefenseRate > 0 && specialFactor > 0.01) {
+      const pdScale = 0.35 + 0.65 * specialFactor;
       let interceptChance = 0;
       if (weaponId === 'heavy_torpedo' || attacker.meta.isDrone) {
-        interceptChance = targetSpecial.pointDefenseRate;
+        interceptChance = targetSpecial.pointDefenseRate * pdScale;
       } else if (attacker.meta.hullId === 'striker') {
-        interceptChance = targetSpecial.pointDefenseRate * 0.35;
+        interceptChance = targetSpecial.pointDefenseRate * 0.35 * pdScale;
       }
       if (interceptChance > 0 && rng.chance(interceptChance)) {
         return;
@@ -779,8 +909,12 @@ export function simulateBattle(setup: BattleSetup): BattleLog {
       dmg *= 0.72;
     }
 
-    // Dispersion Matrix caps individual hit damage (temporarily disabled while hacked)
-    if (targetSpecial.damageCapPerHit !== null && !target.hacked) {
+    // Dispersion Matrix caps individual hit damage (temporarily disabled while hacked; degrades only if hull & special severely damaged)
+    const dispersionActive =
+      targetSpecial.damageCapPerHit !== null &&
+      !target.hacked &&
+      (specialFactor > 0 || target.hp > target.meta.maxHp * 0.55);
+    if (dispersionActive && targetSpecial.damageCapPerHit !== null) {
       const cap = targetSpecial.damageCapPerHit * DISPERSION_CAP_SCALE;
       if (dmg > cap) {
         dmg = cap;
@@ -828,10 +962,16 @@ export function simulateBattle(setup: BattleSetup): BattleLog {
     target.lastDamagedTime = time;
     attacker.meta.totalDamageDealt = round2(attacker.meta.totalDamageDealt + totalApplied);
 
+    // Localized impact zone & non-lethal subsystem damage for non-drone ships
+    let hitInfo: { localHitOffset: [number, number, number]; hitZone: HitZone } | null = null;
+    if (!target.meta.isDrone && (shieldAbsorbed > 1 || actualHullDmg > 1)) {
+      hitInfo = computeLocalHitInfo(attacker, target, rng);
+    }
+
     if (
       shieldAbsorbed > 3 &&
       !target.meta.isDrone &&
-      time - target.lastShieldHitEventTime >= 0.6
+      time - target.lastShieldHitEventTime >= 0.45
     ) {
       target.lastShieldHitEventTime = time;
       pushEvent(time, 'shield_hit', {
@@ -841,7 +981,79 @@ export function simulateBattle(setup: BattleSetup): BattleLog {
         weaponId,
         damage: round2(shieldAbsorbed),
         side: target.meta.side,
+        hitZone: hitInfo?.hitZone,
+        localHitOffset: hitInfo?.localHitOffset,
       });
+    }
+
+    // Hull breach decals + localized subsystem damage when armor is penetrated (ship still alive)
+    if (!target.meta.isDrone && target.hp > 0 && actualHullDmg > 0 && hitInfo) {
+      const heavyThreshold = Math.max(4, target.meta.maxHp * 0.025);
+      if (actualHullDmg >= heavyThreshold && time - target.lastHullBreachEventTime >= 0.45) {
+        target.lastHullBreachEventTime = time;
+        pushEvent(time, 'hull_breach', {
+          actorId: attacker.meta.id,
+          targetId: target.meta.id,
+          position: [round2(target.x), round2(target.y), round2(target.z)],
+          weaponId,
+          damage: round2(actualHullDmg),
+          side: target.meta.side,
+          hitZone: hitInfo.hitZone,
+          localHitOffset: hitInfo.localHitOffset,
+        });
+      }
+
+      // Route localized structural trauma into the struck subsystem without subtracting extra hull HP
+      const subIdx = chooseSubsystemForZone(hitInfo.hitZone, target, rng);
+      const subScale =
+        weaponId === 'beam_lance' || weaponId === 'rail_artillery' || weaponId === 'heavy_torpedo'
+          ? 0.92
+          : 0.72;
+      const subDmg = actualHullDmg * subScale;
+      if (target.subHp[subIdx] > 0 && subDmg > 0) {
+        target.subHp[subIdx] = Math.max(0, target.subHp[subIdx] - subDmg);
+        const subPct = Math.round(
+          clamp((target.subHp[subIdx] / Math.max(1, target.subMaxHp[subIdx])) * 100, 0, 100),
+        );
+        const subId = SUBSYSTEM_IDS[subIdx];
+
+        if (subPct <= 50 && !target.subDamagedEmitted[subIdx] && subPct > 0) {
+          target.subDamagedEmitted[subIdx] = true;
+          pushEvent(time, 'module_damaged', {
+            actorId: target.meta.id,
+            targetId: attacker.meta.id,
+            position: [round2(target.x), round2(target.y), round2(target.z)],
+            weaponId,
+            damage: round2(subDmg),
+            side: target.meta.side,
+            hitZone: hitInfo.hitZone,
+            localHitOffset: hitInfo.localHitOffset,
+            subsystem: subId,
+            subsystemPct: subPct,
+            label: `${target.meta.blueprintName}: ${SUBSYSTEM_LABELS[subId]} damaged (${subPct}%)`,
+          });
+        } else if (subPct === 0 && !target.subDestroyedEmitted[subIdx]) {
+          target.subDamagedEmitted[subIdx] = true;
+          target.subDestroyedEmitted[subIdx] = true;
+          if (subIdx === 3 && target.cloaked) {
+            target.cloaked = false;
+            target.cloakRemaining = 0;
+          }
+          pushEvent(time, 'module_destroyed', {
+            actorId: target.meta.id,
+            targetId: attacker.meta.id,
+            position: [round2(target.x), round2(target.y), round2(target.z)],
+            weaponId,
+            damage: round2(subDmg),
+            side: target.meta.side,
+            hitZone: hitInfo.hitZone,
+            localHitOffset: hitInfo.localHitOffset,
+            subsystem: subId,
+            subsystemPct: 0,
+            label: `${target.meta.blueprintName}: ${SUBSYSTEM_LABELS[subId]} destroyed`,
+          });
+        }
+      }
     }
 
     if (target.hp <= 0) {
@@ -964,6 +1176,11 @@ export function simulateBattle(setup: BattleSetup): BattleLog {
         hackCooldownTimer: 0,
         lastDamagedTime: -999,
         lastShieldHitEventTime: -999,
+        lastHullBreachEventTime: -999,
+        subHp: [1, 1, 1, 1],
+        subMaxHp: [1, 1, 1, 1],
+        subDamagedEmitted: [false, false, false, false],
+        subDestroyedEmitted: [false, false, false, false],
         alive: true,
         active: true,
         orbitPhase: rng.range(0, Math.PI * 2),
@@ -1086,16 +1303,18 @@ export function simulateBattle(setup: BattleSetup): BattleLog {
           }
         }
 
-        // Light shield regen when out of fire and not hacked
+        // Light shield regen when out of fire, not hacked, and shield generator intact
+        const shieldGenFactor = getSubsystemFactor(e, 2);
         if (
           !e.hacked &&
+          shieldGenFactor > 0 &&
           e.meta.maxShield > 0 &&
           e.shield < e.meta.maxShield &&
           currentTime - e.lastDamagedTime >= 5.0
         ) {
           e.shield = Math.min(
             e.meta.maxShield,
-            e.shield + e.meta.maxShield * 0.015 * SIM_TICK_DT,
+            e.shield + e.meta.maxShield * 0.015 * shieldGenFactor * SIM_TICK_DT,
           );
         }
 
@@ -1204,8 +1423,13 @@ export function simulateBattle(setup: BattleSetup): BattleLog {
         desiredY /= dLen;
         desiredZ /= dLen;
 
-        // Smooth heading turn using turnRate
-        const turnAlpha = clamp(e.turnRate * SIM_TICK_DT * 0.65, 0.08, 0.85);
+        // Smooth heading turn using turnRate (degrades when engines subsystem damaged)
+        const engineFactor = getSubsystemFactor(e, 0);
+        const turnAlpha = clamp(
+          e.turnRate * (0.4 + 0.6 * engineFactor) * SIM_TICK_DT * 0.65,
+          0.06,
+          0.85,
+        );
         e.fx = e.fx + (desiredX - e.fx) * turnAlpha;
         e.fy = e.fy + (desiredY - e.fy) * turnAlpha;
         e.fz = e.fz + (desiredZ - e.fz) * turnAlpha;
@@ -1214,8 +1438,8 @@ export function simulateBattle(setup: BattleSetup): BattleLog {
         e.fy /= fLen;
         e.fz /= fLen;
 
-        // Integrate velocity and position
-        const speedMult = e.hacked ? 0.65 : 1.0;
+        // Integrate velocity and position (crippled engines slow ship to ~35% cruise)
+        const speedMult = (e.hacked ? 0.65 : 1.0) * (0.35 + 0.65 * engineFactor);
         const targetSpeed = e.maxSpeed * speedMult;
         e.vx = e.vx * 0.6 + e.fx * targetSpeed * 0.4;
         e.vy = e.vy * 0.6 + e.fy * targetSpeed * 0.4;
@@ -1241,9 +1465,10 @@ export function simulateBattle(setup: BattleSetup): BattleLog {
           const enemies = e.meta.side === 'attacker' ? defenderList : attackerList;
           const special = SPECIALS[e.meta.specialId];
 
-          // Cyber Hack Suite EMP pulse
-          if (special.hackCooldownSec > 0 && !e.hacked) {
-            e.hackCooldownTimer -= SIM_TICK_DT;
+          // Cyber Hack Suite EMP pulse (degrades or disables when special pod destroyed)
+          const specialSubFactor = getSubsystemFactor(e, 3);
+          if (special.hackCooldownSec > 0 && !e.hacked && specialSubFactor > 0) {
+            e.hackCooldownTimer -= SIM_TICK_DT * (0.5 + 0.5 * specialSubFactor);
             if (e.hackCooldownTimer <= 0) {
               let hackTarget: SimEntity | null = null;
               let bestVal = -1;
@@ -1282,8 +1507,9 @@ export function simulateBattle(setup: BattleSetup): BattleLog {
             }
           }
 
-          // Weapon cooldown (halved fire rate while hacked)
-          const cdRate = e.hacked ? 0.5 : 1.0;
+          // Weapon cooldown (halved while hacked; crippled weapons fall back to 45% reserve rate)
+          const weaponSubFactor = getSubsystemFactor(e, 1);
+          const cdRate = (e.hacked ? 0.5 : 1.0) * (0.45 + 0.55 * weaponSubFactor);
           e.cooldownTimer -= SIM_TICK_DT * cdRate;
           if (e.cooldownTimer > 0) continue;
 
@@ -1393,7 +1619,8 @@ export function simulateBattle(setup: BattleSetup): BattleLog {
             let logicalTargetBudget = weapon.aoeMaxTargets;
             for (let k = 0; k < inRadius.length && logicalTargetBudget > 0; k++) {
               const hitTarget = inRadius[k].ent;
-              const hitChance = computeHitChance(hitTarget.evasion, weapon.trackingBonus);
+              const effEvasion = hitTarget.evasion * (0.35 + 0.65 * getSubsystemFactor(hitTarget, 0));
+              const hitChance = computeHitChance(effEvasion, weapon.trackingBonus);
               const unitsConsumed = Math.min(hitTarget.meta.squadronSize, logicalTargetBudget);
               logicalTargetBudget -= unitsConsumed;
 
@@ -1409,7 +1636,8 @@ export function simulateBattle(setup: BattleSetup): BattleLog {
             }
           } else {
             // Single-target weapon
-            const hitChance = computeHitChance(target.evasion, weapon.trackingBonus);
+            const effEvasion = target.evasion * (0.35 + 0.65 * getSubsystemFactor(target, 0));
+            const hitChance = computeHitChance(effEvasion, weapon.trackingBonus);
             if (rng.chance(hitChance)) {
               applyDamage(e, target, baseShotDamage, e.meta.weaponId, false, currentTime);
             }

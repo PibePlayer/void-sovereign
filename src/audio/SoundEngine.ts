@@ -476,6 +476,15 @@ export class SoundEngine {
       case 'shield_hit':
         this.playShieldHit();
         break;
+      case 'hull_breach':
+        this.playHullBreach();
+        break;
+      case 'module_damaged':
+        this.playModuleDamaged();
+        break;
+      case 'module_destroyed':
+        this.playModuleDestroyed();
+        break;
       case 'ship_destroyed':
         this.playExplosion();
         break;
@@ -704,6 +713,93 @@ export class SoundEngine {
     this.trackVoice(osc);
     osc.start(now);
     osc.stop(now + 0.18);
+  }
+
+  public playHullBreach(): void {
+    const ctx = this.canTriggerSfx('hull_breach', 110);
+    if (!ctx || !this.sfxGain) return;
+
+    const now = ctx.currentTime;
+    const osc = ctx.createOscillator();
+    const filter = ctx.createBiquadFilter();
+    const gain = ctx.createGain();
+
+    osc.type = 'sawtooth';
+    osc.frequency.setValueAtTime(165, now);
+    osc.frequency.exponentialRampToValueAtTime(42, now + 0.2);
+
+    filter.type = 'bandpass';
+    filter.frequency.setValueAtTime(520, now);
+    filter.Q.setValueAtTime(2.4, now);
+
+    gain.gain.setValueAtTime(0.0001, now);
+    gain.gain.linearRampToValueAtTime(0.16, now + 0.008);
+    gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.22);
+
+    osc.connect(filter);
+    filter.connect(gain);
+    gain.connect(this.sfxGain);
+
+    this.trackVoice(osc);
+    osc.start(now);
+    osc.stop(now + 0.23);
+  }
+
+  public playModuleDamaged(): void {
+    const ctx = this.canTriggerSfx('module_damaged', 180);
+    if (!ctx || !this.sfxGain) return;
+
+    const now = ctx.currentTime;
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+
+    osc.type = 'triangle';
+    osc.frequency.setValueAtTime(860, now);
+    osc.frequency.exponentialRampToValueAtTime(310, now + 0.16);
+
+    gain.gain.setValueAtTime(0.0001, now);
+    gain.gain.linearRampToValueAtTime(0.14, now + 0.01);
+    gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.18);
+
+    osc.connect(gain);
+    gain.connect(this.sfxGain);
+
+    this.trackVoice(osc);
+    osc.start(now);
+    osc.stop(now + 0.19);
+  }
+
+  public playModuleDestroyed(): void {
+    const ctx = this.canTriggerSfx('module_destroyed', 160);
+    if (!ctx || !this.sfxGain) return;
+
+    const now = ctx.currentTime;
+    const osc = ctx.createOscillator();
+    const sub = ctx.createOscillator();
+    const gain = ctx.createGain();
+
+    osc.type = 'sawtooth';
+    osc.frequency.setValueAtTime(620, now);
+    osc.frequency.exponentialRampToValueAtTime(95, now + 0.34);
+
+    sub.type = 'sine';
+    sub.frequency.setValueAtTime(115, now);
+    sub.frequency.exponentialRampToValueAtTime(34, now + 0.36);
+
+    gain.gain.setValueAtTime(0.0001, now);
+    gain.gain.linearRampToValueAtTime(0.22, now + 0.012);
+    gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.38);
+
+    osc.connect(gain);
+    sub.connect(gain);
+    gain.connect(this.sfxGain);
+
+    this.trackVoice(osc);
+    this.trackVoice(sub);
+    osc.start(now);
+    sub.start(now);
+    osc.stop(now + 0.4);
+    sub.stop(now + 0.4);
   }
 
   public playArc(): void {

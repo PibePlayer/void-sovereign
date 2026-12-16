@@ -32,7 +32,11 @@ import {
   ProjectedShipMarker,
   TimelineBeat,
 } from '../core/types';
-import { BattleViewport3D } from '../renderer/BattleViewport3D';
+import {
+  BattleViewport3D,
+  UltraPreRenderProgress,
+  UltraPreRenderResult,
+} from '../renderer/BattleViewport3D';
 
 declare global {
   interface Window {
@@ -62,11 +66,56 @@ export interface BattleCinemaViewProps {
 interface LiveEntityTelemetry {
   hp: number;
   shield: number;
+  subsystems: [number, number, number, number];
   alive: boolean;
   cloaked: boolean;
   hacked: boolean;
   targetId: string | null;
 }
+
+interface PreRenderPreset {
+  id: '1080p60' | '1440p60' | '4k30';
+  label: string;
+  badge: string;
+  desc: string;
+  width: number;
+  height: number;
+  fps: number;
+  bitrate: number;
+}
+
+const PRE_RENDER_PRESETS: readonly PreRenderPreset[] = [
+  {
+    id: '1080p60',
+    label: '1080p · 60 FPS Cine Ultra',
+    badge: 'RECOMENDADO',
+    desc: '1920×1080 · 8× MSAA HDR · Sombras 2K · 14 Mbps VP9 · Cero saltos de fotograma',
+    width: 1920,
+    height: 1080,
+    fps: 60,
+    bitrate: 14_000_000,
+  },
+  {
+    id: '1440p60',
+    label: '1440p · 60 FPS QHD Master',
+    badge: 'ALTA DEFINICIÓN',
+    desc: '2560×1440 · 8× MSAA HDR · Máxima densidad VFX · 20 Mbps VP9',
+    width: 2560,
+    height: 1440,
+    fps: 60,
+    bitrate: 20_000_000,
+  },
+  {
+    id: '4k30',
+    label: '4K UHD · 30 FPS Master',
+    badge: 'ARCHIVO 4K',
+    desc: '3840×2160 · 8× MSAA HDR · Detalle máximo de blindaje y rayos · 26 Mbps VP9',
+    width: 3840,
+    height: 2160,
+    fps: 30,
+    bitrate: 26_000_000,
+  },
+];
 
 interface LiveFleetStrength {
   attackerShips: number;
@@ -125,6 +174,12 @@ function localizeBeatLabel(beat: TimelineBeat): string {
       return beat.label
         .replace(/^Cloak Reveal:\s*/i, 'Emboscada: ')
         .replace(/^Cloaked Wing Revealed$/i, 'Emboscada Camuflada');
+    case 'module_destroyed':
+      return beat.label
+        .replace(/Engines destroyed/i, 'Motores destruidos')
+        .replace(/Weapons destroyed/i, 'Armamento destruido')
+        .replace(/Shield Gen destroyed/i, 'Gen. Escudos destruido')
+        .replace(/Special Pod destroyed/i, 'Módulo Especial destruido');
     case 'capital_destroyed':
       return beat.label
         .replace(/^Capital Destroyed:\s*/i, 'Buque Capital Destruido: ')
@@ -190,9 +245,21 @@ function getLiveEntityTelemetry(
   const dead = meta.deathTime !== null && timeSec >= meta.deathTime;
   const alive = spawned && !dead && (alpha < 0.5 ? a.alive : b.alive);
 
+  const subA = a.subsystems ?? [100, 100, 100, 100];
+  const subB = b.subsystems ?? subA;
+  const subsystems: [number, number, number, number] = alive
+    ? [
+        Math.round(subA[0] + (subB[0] - subA[0]) * alpha),
+        Math.round(subA[1] + (subB[1] - subA[1]) * alpha),
+        Math.round(subA[2] + (subB[2] - subA[2]) * alpha),
+        Math.round(subA[3] + (subB[3] - subA[3]) * alpha),
+      ]
+    : [0, 0, 0, 0];
+
   return {
     hp: alive ? a.hp + (b.hp - a.hp) * alpha : 0,
     shield: alive ? a.shield + (b.shield - a.shield) * alpha : 0,
+    subsystems,
     alive,
     cloaked: alive ? (alpha < 0.5 ? a.cloaked : b.cloaked) : false,
     hacked: alive ? (alpha < 0.5 ? a.hacked : b.hacked) : false,
@@ -310,6 +377,17 @@ export const BattleCinemaView: React.FC<BattleCinemaViewProps> = ({
   const [showSummary, setShowSummary] = useState<boolean>(false);
   const [exportingPct, setExportingPct] = useState<number | null>(null);
   const [exportToast, setExportToast] = useState<{ text: string; error?: boolean } | null>(null);
+
+  // Offline Ultra Pre-Render Studio & Synchronized Video Playback state
+  const [showPreRenderModal, setShowPreRenderModal] = useState<boolean>(false);
+  const [selectedPresetId, setSelectedPresetId] = useState<PreRenderPreset['id']>('1080p60');
+  const [preRenderProgress, setPreRenderProgress] = useState<UltraPreRenderProgress | null>(null);
+  const [preRenderedClip, setPreRenderedClip] = useState<
+    (UltraPreRenderResult & { objectUrl: string }) | null
+  >(null);
+  const [ultraVideoMode, setUltraVideoMode] = useState<boolean>(false);
+  const ultraVideoRef = useRef<HTMLVideoElement | null>(null);
+  const lastVideoEventTimeRef = useRef<number>(-0.001);
 
   // Refs synced for 60 FPS callbacks without re-creating viewport
   const scannerActiveRef = useRef(scannerActive);
@@ -470,10 +548,99 @@ export const BattleCinemaView: React.FC<BattleCinemaViewProps> = ({
     }
   }, []);
 
+  // Cleanup pre-rendered object URL on battle change or unmount
+  useEffect(() => {
+    return () => {
+      if (preRenderedClip?.objectUrl) {
+        URL.revokeObjectURL(preRenderedClip.objectUrl);
+      }
+    };
+  }, [preRenderedClip]);
+
+  // Reset pre-rendered video when loading a new battle
+  useEffect(() => {
+    setUltraVideoMode(false);
+    setPreRenderedClip((prev) => {
+      if (prev?.objectUrl) URL.revokeObjectURL(prev.objectUrl);
+      return null;
+    });
+  }, [battleLog.id]);
+
+  // Sync Battle Scan overlay & SoundEngine live on top of pre-rendered Ultra <video> playback!
+  useEffect(() => {
+    if (!ultraVideoMode || !preRenderedClip) return;
+    let rafId = 0;
+    const timeline = preRenderedClip.videoToSimTimeline;
+
+    const mapVideoToSim = (videoTime: number): number => {
+      const idx = Math.max(0, Math.min(timeline.length - 1, Math.floor(videoTime * 10)));
+      return timeline[idx] ?? Math.min(battleLog.duration, videoTime);
+    };
+
+    const step = () => {
+      const vid = ultraVideoRef.current;
+      const vp = viewportRef.current;
+      if (vid && vp) {
+        const simT = mapVideoToSim(vid.currentTime);
+        setTimeSec(simT);
+        setPlaying(!vid.paused && !vid.ended);
+
+        // Trigger synchronized procedural SoundEngine cues while playing
+        if (!vid.paused && simT > lastVideoEventTimeRef.current) {
+          const fromT = lastVideoEventTimeRef.current;
+          for (const ev of battleLog.events) {
+            if (ev.time > fromT && ev.time <= simT) {
+              soundEngine.playBattleEvent(ev);
+            }
+            if (ev.time > simT) break;
+          }
+          lastVideoEventTimeRef.current = simT;
+        } else if (simT < lastVideoEventTimeRef.current - 0.1) {
+          lastVideoEventTimeRef.current = simT;
+        }
+
+        // Sync Battle Scan projected markers directly over the pre-rendered video!
+        if (scannerActiveRef.current || selectedEntityIdRef.current !== null) {
+          const synced = vp.syncExternalPlaybackTime(simT);
+          setMarkers(synced.markers);
+          if (synced.shot && synced.shot.id !== lastShotIdRef.current) {
+            lastShotIdRef.current = synced.shot.id;
+            setCurrentShot(synced.shot);
+          }
+        }
+      }
+      rafId = requestAnimationFrame(step);
+    };
+
+    rafId = requestAnimationFrame(step);
+    return () => cancelAnimationFrame(rafId);
+  }, [battleLog, preRenderedClip, ultraVideoMode]);
+
   const togglePlayPause = useCallback(() => {
+    soundEngine.unlock();
+    if (ultraVideoMode && ultraVideoRef.current) {
+      const vid = ultraVideoRef.current;
+      if (vid.paused || vid.ended) {
+        if (vid.ended) {
+          vid.currentTime = 0;
+          lastVideoEventTimeRef.current = -0.001;
+        }
+        setShowSummary(false);
+        void vid.play();
+        setPlaying(true);
+      } else {
+        vid.pause();
+        setPlaying(false);
+        if (settingsRef.current.autoScanOnPause && !scannerActiveRef.current) {
+          setScannerActive(true);
+          soundEngine.playScannerToggle(true);
+        }
+      }
+      return;
+    }
+
     const vp = viewportRef.current;
     if (!vp) return;
-    soundEngine.unlock();
     if (playingRef.current) {
       vp.pause();
       if (settingsRef.current.autoScanOnPause && !scannerActiveRef.current) {
@@ -484,20 +651,40 @@ export const BattleCinemaView: React.FC<BattleCinemaViewProps> = ({
       setShowSummary(false);
       vp.play();
     }
-  }, []);
+  }, [ultraVideoMode]);
 
   const handleSeek = useCallback(
     (targetTime: number) => {
-      const vp = viewportRef.current;
-      if (!vp) return;
       const clamped = Math.max(0, Math.min(battleLog.duration, targetTime));
       if (clamped < battleLog.duration - 0.15) {
         setShowSummary(false);
       }
+      if (ultraVideoMode && ultraVideoRef.current && preRenderedClip) {
+        // Binary search videoToSimTimeline for matching video timestamp
+        const tl = preRenderedClip.videoToSimTimeline;
+        let lo = 0;
+        let hi = tl.length - 1;
+        while (lo < hi) {
+          const mid = (lo + hi) >>> 1;
+          if (tl[mid] < clamped) lo = mid + 1;
+          else hi = mid;
+        }
+        ultraVideoRef.current.currentTime = lo / 10;
+        lastVideoEventTimeRef.current = clamped;
+        const synced = viewportRef.current?.syncExternalPlaybackTime(clamped);
+        if (synced) {
+          setMarkers(synced.markers);
+          if (synced.shot) setCurrentShot(synced.shot);
+        }
+        setTimeSec(clamped);
+        return;
+      }
+      const vp = viewportRef.current;
+      if (!vp) return;
       vp.seek(clamped);
       setTimeSec(clamped);
     },
-    [battleLog.duration],
+    [battleLog.duration, preRenderedClip, ultraVideoMode],
   );
 
   const handleRewind10 = useCallback(() => {
@@ -505,11 +692,17 @@ export const BattleCinemaView: React.FC<BattleCinemaViewProps> = ({
     handleSeek(timeSec - 10);
   }, [handleSeek, timeSec]);
 
-  const handleSpeedChange = useCallback((mult: number) => {
-    soundEngine.playUiClick();
-    setSpeed(mult);
-    viewportRef.current?.setSpeed(mult);
-  }, []);
+  const handleSpeedChange = useCallback(
+    (mult: number) => {
+      soundEngine.playUiClick();
+      setSpeed(mult);
+      if (ultraVideoMode && ultraVideoRef.current) {
+        ultraVideoRef.current.playbackRate = mult;
+      }
+      viewportRef.current?.setSpeed(mult);
+    },
+    [ultraVideoMode],
+  );
 
   const handleToggleCameraMode = useCallback(() => {
     soundEngine.playUiClick();
@@ -613,23 +806,9 @@ export const BattleCinemaView: React.FC<BattleCinemaViewProps> = ({
     [seekFromClientX],
   );
 
-  // Export WebM clip (Electron native Save dialog OR browser download)
-  const handleExportWebM = useCallback(async () => {
-    const vp = viewportRef.current;
-    if (!vp || isExportingRef.current) return;
-    soundEngine.playUiClick();
-    isExportingRef.current = true;
-    setExportToast(null);
-    setExportingPct(0);
-    setShowSummary(false);
-
-    try {
-      const blob = await vp.exportClipWebM((pct) => {
-        setExportingPct(pct);
-      });
-
-      const suggestedName = `${sanitizeFilename(battleLog.setup.planetName)}-${battleLog.seed}.webm`;
-
+  const saveBlobToDisk = useCallback(
+    async (blob: Blob, suffix = '') => {
+      const suggestedName = `${sanitizeFilename(battleLog.setup.planetName)}-${battleLog.seed}${suffix}.webm`;
       if (window.voidSovereignDesktop?.saveVideoClip) {
         const buffer = await blob.arrayBuffer();
         const res = await window.voidSovereignDesktop.saveVideoClip(buffer, suggestedName);
@@ -651,6 +830,99 @@ export const BattleCinemaView: React.FC<BattleCinemaViewProps> = ({
         window.setTimeout(() => URL.revokeObjectURL(url), 5000);
         setExportToast({ text: `Video descargado: ${suggestedName}` });
       }
+    },
+    [battleLog],
+  );
+
+  // Deterministic Offline Ultra Pre-Render
+  const handleStartPreRender = useCallback(async () => {
+    const vp = viewportRef.current;
+    if (!vp || isExportingRef.current) return;
+    const preset = PRE_RENDER_PRESETS.find((p) => p.id === selectedPresetId) ?? PRE_RENDER_PRESETS[0];
+
+    soundEngine.playUiClick();
+    isExportingRef.current = true;
+    setUltraVideoMode(false);
+    setShowSummary(false);
+    setExportToast(null);
+    setPreRenderProgress({
+      frame: 0,
+      totalFrames: Math.max(1, Math.ceil(battleLog.duration * preset.fps)),
+      pct: 0,
+      elapsedSec: 0,
+      etaSec: 0,
+      simTimeSec: 0,
+    });
+
+    try {
+      const result = await vp.preRenderUltraClip(
+        {
+          width: preset.width,
+          height: preset.height,
+          fps: preset.fps,
+          bitrate: preset.bitrate,
+        },
+        (progress) => {
+          setPreRenderProgress(progress);
+        },
+      );
+
+      const objectUrl = URL.createObjectURL(result.blob);
+      setPreRenderedClip((prev) => {
+        if (prev?.objectUrl) URL.revokeObjectURL(prev.objectUrl);
+        return { ...result, objectUrl };
+      });
+      setExportToast({
+        text: `Pre-render Ultra (${preset.width}×${preset.height} @ ${preset.fps}fps) completado. ¡Listo para ver o guardar!`,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setExportToast({ text: msg, error: !msg.toLowerCase().includes('cancelado') });
+    } finally {
+      isExportingRef.current = false;
+      setPreRenderProgress(null);
+    }
+  }, [battleLog.duration, selectedPresetId]);
+
+  const handleCancelPreRender = useCallback(() => {
+    soundEngine.playUiClick();
+    viewportRef.current?.cancelPreRender();
+  }, []);
+
+  const handleEnterUltraVideoPlayer = useCallback(() => {
+    if (!preRenderedClip) return;
+    soundEngine.playUiClick();
+    viewportRef.current?.pause();
+    setShowPreRenderModal(false);
+    setCameraMode('cinematic');
+    setUltraVideoMode(true);
+    lastVideoEventTimeRef.current = -0.001;
+    window.setTimeout(() => {
+      const vid = ultraVideoRef.current;
+      if (vid) {
+        vid.currentTime = 0;
+        vid.playbackRate = speed;
+        void vid.play();
+        setPlaying(true);
+      }
+    }, 40);
+  }, [preRenderedClip, speed]);
+
+  // Export WebM clip (Electron native Save dialog OR browser download)
+  const handleExportWebM = useCallback(async () => {
+    const vp = viewportRef.current;
+    if (!vp || isExportingRef.current) return;
+    soundEngine.playUiClick();
+    isExportingRef.current = true;
+    setExportToast(null);
+    setExportingPct(0);
+    setShowSummary(false);
+
+    try {
+      const blob = await vp.exportClipWebM((pct) => {
+        setExportingPct(pct);
+      });
+      await saveBlobToDisk(blob);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       setExportToast({ text: `No se pudo exportar WebM: ${msg}`, error: true });
@@ -658,7 +930,7 @@ export const BattleCinemaView: React.FC<BattleCinemaViewProps> = ({
       isExportingRef.current = false;
       setExportingPct(null);
     }
-  }, [battleLog]);
+  }, [saveBlobToDisk]);
 
   useEffect(() => {
     if (!exportToast) return;
@@ -752,6 +1024,41 @@ export const BattleCinemaView: React.FC<BattleCinemaViewProps> = ({
         onPointerUp={handleCanvasPointerUp}
       />
 
+      {/* Synchronized Pre-Rendered Ultra Video Layer (Galactic Reign interactive cinema!) */}
+      {ultraVideoMode && preRenderedClip && (
+        <div className="cinema-ultra-video-layer">
+          <video
+            ref={ultraVideoRef}
+            src={preRenderedClip.objectUrl}
+            className="cinema-ultra-video"
+            muted
+            playsInline
+            onEnded={() => {
+              setPlaying(false);
+              setShowSummary(true);
+            }}
+          />
+          <div className="cinema-ultra-badge">
+            <Sparkles size={12} />
+            <span>
+              CINE PRE-RENDERIZADO ULTRA · {preRenderedClip.width}×{preRenderedClip.height} ·{' '}
+              {preRenderedClip.fps} FPS
+            </span>
+            <button
+              type="button"
+              className="cinema-ultra-exit-btn"
+              onClick={() => {
+                soundEngine.playUiClick();
+                setUltraVideoMode(false);
+                viewportRef.current?.seek(timeSec);
+              }}
+            >
+              Volver a 3D en vivo
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Optional Cinematic Letterbox Bars */}
       <div
         className={`cinema-letterbox cinema-letterbox-top ${settings.showLetterbox ? '' : 'is-hidden'}`}
@@ -821,6 +1128,22 @@ export const BattleCinemaView: React.FC<BattleCinemaViewProps> = ({
                     <span>{m.blueprintName}</span>
                     {m.cloaked && <span className="cinema-marker-tag cloaked">[CLOAKED]</span>}
                     {m.hacked && <span className="cinema-marker-tag hacked">[EMP HACKED]</span>}
+                    {m.alive && m.subsystems && m.subsystems[0] <= 50 && (
+                      <span className={`cinema-marker-tag ${m.subsystems[0] === 0 ? 'dead' : 'sub-warn'}`}>
+                        [ENG {m.subsystems[0] === 0 ? '✕' : '↓'}]
+                      </span>
+                    )}
+                    {m.alive && m.subsystems && m.subsystems[1] <= 50 && (
+                      <span className={`cinema-marker-tag ${m.subsystems[1] === 0 ? 'dead' : 'sub-warn'}`}>
+                        [WEP {m.subsystems[1] === 0 ? '✕' : '↓'}]
+                      </span>
+                    )}
+                    {m.alive && m.subsystems && m.subsystems[2] === 0 && (
+                      <span className="cinema-marker-tag dead">[SHD ✕]</span>
+                    )}
+                    {m.alive && m.subsystems && m.subsystems[3] === 0 && (
+                      <span className="cinema-marker-tag dead">[MOD ✕]</span>
+                    )}
                     {!m.alive && <span className="cinema-marker-tag dead">[DESTRUIDA]</span>}
                   </div>
                 )}
@@ -1076,6 +1399,83 @@ export const BattleCinemaView: React.FC<BattleCinemaViewProps> = ({
                       </div>
                     </div>
                   </div>
+
+                  {/* Subsystem Integrity Grid (Non-Lethal Module Damage Forensics) */}
+                  {!meta.isDrone && (
+                    <div className="cinema-subsystems-block">
+                      <div className="cinema-module-label" style={{ marginBottom: 4 }}>
+                        INTEGRIDAD DE MÓDULOS
+                      </div>
+                      <div className="cinema-subsystems-grid">
+                        {[
+                          {
+                            label: 'Motores',
+                            pct: selectedTelemetry.subsystems[0],
+                            penalty:
+                              selectedTelemetry.subsystems[0] === 0
+                                ? '-65% Vel / Evasión'
+                                : selectedTelemetry.subsystems[0] <= 50
+                                  ? 'Empuje reducido'
+                                  : 'Óptimo',
+                          },
+                          {
+                            label: 'Armamento',
+                            pct: selectedTelemetry.subsystems[1],
+                            penalty:
+                              selectedTelemetry.subsystems[1] === 0
+                                ? 'Reserva (-55% cad.)'
+                                : selectedTelemetry.subsystems[1] <= 50
+                                  ? 'Cadencia reducida'
+                                  : 'Óptimo',
+                          },
+                          {
+                            label: 'Gen. Escudos',
+                            pct: selectedTelemetry.subsystems[2],
+                            penalty:
+                              selectedTelemetry.subsystems[2] === 0
+                                ? 'Sin regeneración'
+                                : selectedTelemetry.subsystems[2] <= 50
+                                  ? 'Regen. lenta'
+                                  : 'Óptimo',
+                          },
+                          {
+                            label: 'Mód. Especial',
+                            pct: selectedTelemetry.subsystems[3],
+                            penalty:
+                              meta.specialId === 'none'
+                                ? 'Sin módulo'
+                                : selectedTelemetry.subsystems[3] === 0
+                                  ? 'Desactivado'
+                                  : selectedTelemetry.subsystems[3] <= 50
+                                    ? 'Degradado'
+                                    : 'Óptimo',
+                          },
+                        ].map((sub) => {
+                          const stateCls =
+                            sub.pct === 0
+                              ? 'is-destroyed'
+                              : sub.pct <= 50
+                                ? 'is-damaged'
+                                : 'is-intact';
+                          return (
+                            <div key={sub.label} className={`cinema-sub-cell ${stateCls}`}>
+                              <div className="cinema-sub-head">
+                                <span>{sub.label}</span>
+                                <strong>{sub.pct}%</strong>
+                              </div>
+                              <div className="cinema-vital-track" style={{ height: 4 }}>
+                                <div
+                                  className={`cinema-sub-fill ${stateCls}`}
+                                  style={{ width: `${sub.pct}%` }}
+                                />
+                              </div>
+                              <span className="cinema-sub-status">{sub.penalty}</span>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
 
                   {/* Combat Telemetry Metrics */}
                   <div className="cinema-stats-grid">
@@ -1346,21 +1746,186 @@ export const BattleCinemaView: React.FC<BattleCinemaViewProps> = ({
 
             <button
               type="button"
+              className={`cinema-btn cinema-btn-ultra ${preRenderedClip ? 'is-ready' : ''}`}
+              onClick={() => {
+                soundEngine.playUiClick();
+                setShowPreRenderModal(true);
+              }}
+              disabled={exportingPct !== null}
+              title="Pre-renderizar combate cuadro por cuadro en calidad Ultra sin saltos de FPS"
+            >
+              <Sparkles size={14} />
+              <span>
+                {preRenderProgress
+                  ? `Pre-Render ${preRenderProgress.pct}%`
+                  : preRenderedClip
+                    ? 'Cine Ultra Listo'
+                    : 'Pre-Render Ultra'}
+              </span>
+            </button>
+
+            <button
+              type="button"
               className="cinema-btn"
               onClick={handleExportWebM}
-              disabled={exportingPct !== null}
-              title="Grabar y exportar repetición completa en formato WebM"
+              disabled={exportingPct !== null || preRenderProgress !== null}
+              title="Grabar y exportar repetición rápida en formato WebM"
             >
               {exportingPct !== null ? <Video size={14} /> : <Download size={14} />}
               <span>
                 {exportingPct !== null
                   ? `Exportando ${exportingPct}%...`
-                  : 'Exportar Video (.webm)'}
+                  : 'Exportar Rápido (.webm)'}
               </span>
             </button>
           </div>
         </div>
       </footer>
+
+      {/* Offline Ultra Pre-Render Studio Modal */}
+      {showPreRenderModal && (
+        <div className="cinema-summary-backdrop" data-testid="prerender-modal">
+          <div className="cinema-prerender-card">
+            <div className="cinema-prerender-head">
+              <div>
+                <div className="cinema-summary-eyebrow">
+                  ESTUDIO DE PRE-RENDERIZADO LOCAL · WEBCODECS VP9
+                </div>
+                <h2 className="cinema-summary-title" style={{ fontSize: 20 }}>
+                  Pre-Render Cinematográfico Ultra
+                </h2>
+              </div>
+              {!preRenderProgress && (
+                <button
+                  type="button"
+                  className="cinema-icon-btn"
+                  onClick={() => setShowPreRenderModal(false)}
+                  aria-label="Cerrar estudio de pre-render"
+                >
+                  <X size={16} />
+                </button>
+              )}
+            </div>
+
+            <p className="cinema-prerender-desc">
+              Renderiza cada fotograma de forma determinista (<strong>8× MSAA HDR</strong>, sombras
+              dinámicas 2K, rayos volumétricos y máxima densidad de partículas) sin importar los FPS
+              en tiempo real. Al terminar puedes verlo aquí mismo con <strong>Battle Scan interactivo</strong>{' '}
+              o guardarlo en disco como <code>.webm</code>.
+            </p>
+
+            {!preRenderProgress ? (
+              <>
+                <div className="cinema-preset-list">
+                  {PRE_RENDER_PRESETS.map((preset) => (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      className={`cinema-preset-card ${
+                        selectedPresetId === preset.id ? 'is-selected' : ''
+                      }`}
+                      onClick={() => {
+                        soundEngine.playUiClick();
+                        setSelectedPresetId(preset.id);
+                      }}
+                    >
+                      <div className="cinema-preset-top">
+                        <strong>{preset.label}</strong>
+                        <span className="cinema-preset-badge">{preset.badge}</span>
+                      </div>
+                      <span className="cinema-preset-meta">{preset.desc}</span>
+                    </button>
+                  ))}
+                </div>
+
+                {preRenderedClip && (
+                  <div className="cinema-prerender-ready-box">
+                    <div>
+                      <strong>Master listo:</strong> {preRenderedClip.width}×{preRenderedClip.height} @{' '}
+                      {preRenderedClip.fps} FPS · {(preRenderedClip.blob.size / (1024 * 1024)).toFixed(1)} MB
+                    </div>
+                    <div className="cinema-prerender-ready-actions">
+                      <button
+                        type="button"
+                        className="cinema-btn cinema-btn-primary"
+                        onClick={handleEnterUltraVideoPlayer}
+                      >
+                        <Play size={14} />
+                        <span>Ver Cine Pre-Renderizado</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="cinema-btn"
+                        onClick={() =>
+                          void saveBlobToDisk(
+                            preRenderedClip.blob,
+                            `-ultra-${preRenderedClip.height}p`,
+                          )
+                        }
+                      >
+                        <Download size={14} />
+                        <span>Guardar .webm</span>
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                <div className="cinema-prerender-footer">
+                  <button
+                    type="button"
+                    className="cinema-btn"
+                    onClick={() => setShowPreRenderModal(false)}
+                  >
+                    Cerrar
+                  </button>
+                  <button
+                    type="button"
+                    className="cinema-btn cinema-btn-primary"
+                    onClick={() => void handleStartPreRender()}
+                  >
+                    <Sparkles size={14} />
+                    <span>
+                      {preRenderedClip ? 'Volver a Pre-Renderizar' : 'Iniciar Pre-Render Ultra'}
+                    </span>
+                  </button>
+                </div>
+              </>
+            ) : (
+              <div className="cinema-prerender-progress-box">
+                <div className="cinema-vital-head" style={{ fontSize: 13 }}>
+                  <span>
+                    Renderizando fotograma{' '}
+                    <strong>
+                      {preRenderProgress.frame} / {preRenderProgress.totalFrames}
+                    </strong>
+                  </span>
+                  <strong>{preRenderProgress.pct}%</strong>
+                </div>
+                <div className="cinema-vital-track" style={{ height: 10 }}>
+                  <div
+                    className="cinema-vital-fill shield"
+                    style={{ width: `${preRenderProgress.pct}%` }}
+                  />
+                </div>
+                <div className="cinema-prerender-metrics">
+                  <span>Tiempo batalla: {formatPreciseTime(preRenderProgress.simTimeSec)}</span>
+                  <span>Transcurrido: {formatTime(preRenderProgress.elapsedSec)}</span>
+                  <span>Restante aprox.: {formatTime(preRenderProgress.etaSec)}</span>
+                </div>
+                <div className="cinema-prerender-footer" style={{ marginTop: 10 }}>
+                  <button
+                    type="button"
+                    className="cinema-btn"
+                    onClick={handleCancelPreRender}
+                  >
+                    Cancelar Pre-Render
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* Post-Battle Summary Card */}
       {showSummary && (

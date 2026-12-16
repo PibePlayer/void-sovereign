@@ -268,6 +268,28 @@ function buildBeats(log: BattleLog): TimelineBeat[] {
     }
   }
 
+  // 4b. Capital/Heavy module destruction beats (throttled to avoid cluttering timeline)
+  const modKills = log.events.filter((e) => e.type === 'module_destroyed');
+  let lastModBeatTime = -999;
+  for (const ev of modKills) {
+    const actor = ev.actorId ? metaMap.get(ev.actorId) : undefined;
+    const isHeavyOrCap =
+      actor &&
+      (actor.hullId === 'dreadnaught' ||
+        actor.hullId === 'battleship' ||
+        actor.hullId === 'factory' ||
+        actor.hullId === 'cruiser');
+    if (isHeavyOrCap && ev.time - lastModBeatTime >= 6.5) {
+      lastModBeatTime = ev.time;
+      beats.push({
+        time: round2(ev.time),
+        label: ev.label ?? `${actor.blueprintName}: Subsystem Destroyed`,
+        severity: 'tactical',
+        eventType: 'module_destroyed',
+      });
+    }
+  }
+
   // 5. Capital destruction beats (every Battleship / Dreadnaught / Factory kill!)
   const capKills = log.events.filter((e) => e.type === 'capital_destroyed');
   for (const ev of capKills) {

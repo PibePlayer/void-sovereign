@@ -5,10 +5,11 @@ const path = require('path');
 const fs = require('fs');
 const fsp = require('fs/promises');
 
-// Enable hardware-accelerated WebGL on Windows GPUs
+// Enable hardware-accelerated WebGL on Windows GPUs and allow background Ultra Pre-Render
 app.commandLine.appendSwitch('ignore-gpu-blocklist');
 app.commandLine.appendSwitch('enable-webgl');
 app.commandLine.appendSwitch('enable-accelerated-2d-canvas');
+app.commandLine.appendSwitch('disable-renderer-backgrounding');
 
 let mainWindow = null;
 

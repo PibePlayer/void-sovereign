@@ -2,7 +2,9 @@ import * as THREE from 'three';
 import { EffectComposer } from 'three/examples/jsm/postprocessing/EffectComposer.js';
 import { OutputPass } from 'three/examples/jsm/postprocessing/OutputPass.js';
 import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js';
+import { ShaderPass } from 'three/examples/jsm/postprocessing/ShaderPass.js';
 import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPass.js';
+import { hashStringSeed } from '../core/prng';
 import {
   BattleEntityMeta,
   BattleEvent,
@@ -14,14 +16,96 @@ import {
   FactionId,
   GraphicsQuality,
   ProjectedShipMarker,
+  SubsystemId,
 } from '../core/types';
+import { MAX_SHIELD_HITS } from './ProceduralTextureFactory';
 import {
   getShipBoundingRadius,
+  HeroShipRig,
   ShipGeometryFactory,
   ShipMaterialSet,
 } from './ShipGeometryFactory';
 import { SpaceEnvironment } from './SpaceEnvironment';
 import { VfxManager } from './VfxManager';
+import { DeterministicWebMEncoder } from './WebMEncoder';
+
+export interface UltraPreRenderOptions {
+  width: number;
+  height: number;
+  fps: number;
+  bitrate?: number;
+  /** Render sub-steps per frame for ultra-crisp temporal camera smoothness (1 = standard, 2 = cinema). */
+  supersampleFactor?: number;
+}
+
+export interface UltraPreRenderProgress {
+  frame: number;
+  totalFrames: number;
+  pct: number;
+  elapsedSec: number;
+  etaSec: number;
+  simTimeSec: number;
+}
+
+export interface UltraPreRenderResult {
+  blob: Blob;
+  durationSec: number;
+  width: number;
+  height: number;
+  fps: number;
+  /** Maps rendered video second (index = Math.floor(videoSec * 10)) -> simulation timeSec for Battle Scan sync */
+  videoToSimTimeline: Float32Array;
+}
+
+const CinematicGradeShader = {
+  uniforms: {
+    tDiffuse: { value: null as THREE.Texture | null },
+    uTime: { value: 0 },
+    uChromatic: { value: 0.0008 },
+    uVignette: { value: 0.24 },
+    uGrain: { value: 0.014 },
+  },
+  vertexShader: /* glsl */ `
+    varying vec2 vUv;
+    void main() {
+      vUv = uv;
+      gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+    }
+  `,
+  fragmentShader: /* glsl */ `
+    uniform sampler2D tDiffuse;
+    uniform float uTime;
+    uniform float uChromatic;
+    uniform float uVignette;
+    uniform float uGrain;
+    varying vec2 vUv;
+
+    float rand(vec2 co) {
+      return fract(sin(dot(co, vec2(12.9898, 78.233))) * 43758.5453);
+    }
+
+    void main() {
+      vec2 centered = vUv - 0.5;
+      float dist2 = dot(centered, centered);
+      vec2 offset = centered * (uChromatic * (0.5 + dist2 * 4.5));
+
+      float r = texture2D(tDiffuse, vUv + offset).r;
+      float g = texture2D(tDiffuse, vUv).g;
+      float b = texture2D(tDiffuse, vUv - offset).b;
+      vec3 col = vec3(r, g, b);
+
+      // Subtle cinema vignette
+      float vig = 1.0 - dist2 * uVignette * 2.2;
+      col *= clamp(vig, 0.55, 1.0);
+
+      // Subtle film grain eliminates 8-bit dark nebula banding
+      float grain = (rand(vUv * 512.0 + vec2(fract(uTime * 7.13), fract(uTime * 13.37))) - 0.5) * uGrain;
+      col += vec3(grain);
+
+      gl_FragColor = vec4(max(col, vec3(0.0)), 1.0);
+    }
+  `,
+};
 
 export interface BattleViewportCallbacks {
   onFrameUpdate?: (
@@ -35,13 +119,16 @@ export interface BattleViewportCallbacks {
 
 interface HeroEntityBinding {
   entityIndex: number;
-  group: THREE.Group;
-  primaryMesh: THREE.Mesh;
-  secondaryMesh: THREE.Mesh;
-  emissiveMesh: THREE.Mesh;
-  shieldMesh: THREE.Mesh;
+  rig: HeroShipRig;
   materials: ShipMaterialSet;
   lastMode: 'normal' | 'cloaked' | 'hacked';
+  isCapital: boolean;
+}
+
+interface IndexedHitRecord {
+  time: number;
+  localOffset: THREE.Vector3;
+  damage: number;
 }
 
 interface InstancedBatchBinding {
@@ -57,6 +144,7 @@ interface LiveEntityState {
   quat: THREE.Quaternion;
   hp: number;
   shield: number;
+  subsystems: [number, number, number, number];
   alive: boolean;
   visible: boolean;
   cloaked: boolean;
@@ -99,8 +187,11 @@ export class BattleViewport3D {
   private readonly fleetGroup = new THREE.Group();
 
   private composer: EffectComposer | null = null;
+  private composerTarget: THREE.WebGLRenderTarget | null = null;
   private bloomPass: UnrealBloomPass | null = null;
+  private gradePass: ShaderPass | null = null;
   private postProcessingBroken = false;
+  private readonly explosionLight: THREE.PointLight;
 
   private readonly resizeObserver: ResizeObserver;
   private width = 1;
@@ -114,12 +205,18 @@ export class BattleViewport3D {
   private log: BattleLog | null = null;
   private script: CameraScript | null = null;
   private entityIdToIndex = new Map<string, number>();
-  private shieldHitTimes = new Map<string, number[]>();
+  private entityIndexToHero = new Map<number, HeroEntityBinding>();
+  private shieldHitsByEntity = new Map<string, IndexedHitRecord[]>();
+  private breachHitsByEntity = new Map<string, IndexedHitRecord[]>();
   private capitalDeathTimes: number[] = [];
 
   private heroBindings: HeroEntityBinding[] = [];
   private instancedBatches: InstancedBatchBinding[] = [];
   private liveStates: LiveEntityState[] = [];
+
+  // Offline Ultra Pre-Render state
+  private isPreRendering = false;
+  private preRenderAbortController: AbortController | null = null;
 
   // Playback state
   private timeSec = 0;
@@ -165,6 +262,8 @@ export class BattleViewport3D {
   private readonly tmpColor = new THREE.Color();
   private readonly tmpVec = new THREE.Vector3();
   private readonly tmpVec2 = new THREE.Vector3();
+  private readonly tmpVec3 = new THREE.Vector3();
+  private readonly tmpInvQuat = new THREE.Quaternion();
   private readonly tmpCamForward = new THREE.Vector3();
   private readonly tmpCamRight = new THREE.Vector3();
   private readonly tmpCamUp = new THREE.Vector3();
@@ -202,9 +301,11 @@ export class BattleViewport3D {
     });
     this.renderer.setSize(this.width, this.height, false);
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
-    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    this.renderer.toneMapping = THREE.AgXToneMapping;
     this.renderer.toneMappingExposure = 1.12;
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
+    this.renderer.shadowMap.enabled = this.quality === 'ultra';
+    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 
     const canvas = this.renderer.domElement;
     canvas.style.width = '100%';
@@ -213,9 +314,15 @@ export class BattleViewport3D {
     canvas.style.touchAction = 'none';
     container.appendChild(canvas);
 
-    this.shipFactory = new ShipGeometryFactory();
+    this.shipFactory = new ShipGeometryFactory(
+      Math.min(8, this.renderer.capabilities.getMaxAnisotropy()),
+      this.quality === 'ultra' ? 1024 : 512,
+    );
     this.environment = new SpaceEnvironment();
     this.vfx = new VfxManager();
+
+    this.explosionLight = new THREE.PointLight(0xffb86c, 0, 260, 1.4);
+    this.scene.add(this.explosionLight);
 
     this.fleetGroup.name = 'battle_fleets';
     this.scene.add(this.fleetGroup);
@@ -285,31 +392,51 @@ export class BattleViewport3D {
     return g;
   }
 
-  private initPostProcessing(): void {
+  private initPostProcessing(overrideWidth?: number, overrideHeight?: number, msaaSamples?: number): void {
     this.disposeComposer();
     if (this.postProcessingBroken || this.quality === 'low') {
       return;
     }
 
+    const w = Math.max(1, overrideWidth ?? this.width);
+    const h = Math.max(1, overrideHeight ?? this.height);
+
     try {
-      const composer = new EffectComposer(this.renderer);
+      const maxSamples = this.renderer.capabilities.isWebGL2
+        ? this.renderer.capabilities.maxSamples
+        : 0;
+      const desiredSamples = msaaSamples ?? (this.quality === 'ultra' ? 4 : 2);
+      const samples = this.renderer.capabilities.isWebGL2 ? Math.min(desiredSamples, maxSamples) : 0;
+
+      const rt = new THREE.WebGLRenderTarget(w, h, {
+        type: THREE.HalfFloatType,
+        format: THREE.RGBAFormat,
+        samples,
+      });
+
+      const composer = new EffectComposer(this.renderer, rt);
       const renderPass = new RenderPass(this.scene, this.camera);
-      const bloomStrength = this.quality === 'ultra' ? 0.62 : 0.38;
+      const bloomStrength = this.quality === 'ultra' ? 0.6 : 0.4;
       const bloomPass = new UnrealBloomPass(
-        new THREE.Vector2(this.width, this.height),
+        new THREE.Vector2(w, h),
         bloomStrength,
-        0.48,
-        0.82,
+        0.54,
+        0.92,
       );
+      const gradePass = new ShaderPass(CinematicGradeShader);
       const outputPass = new OutputPass();
 
       composer.addPass(renderPass);
       composer.addPass(bloomPass);
+      composer.addPass(gradePass);
       composer.addPass(outputPass);
-      composer.setSize(this.width, this.height);
+      composer.setPixelRatio(this.renderer.getPixelRatio());
+      composer.setSize(w, h);
 
+      this.composerTarget = rt;
       this.composer = composer;
       this.bloomPass = bloomPass;
+      this.gradePass = gradePass;
     } catch {
       this.postProcessingBroken = true;
       this.disposeComposer();
@@ -321,14 +448,22 @@ export class BattleViewport3D {
       this.bloomPass.dispose();
       this.bloomPass = null;
     }
+    if (this.gradePass) {
+      this.gradePass.dispose();
+      this.gradePass = null;
+    }
     if (this.composer) {
       this.composer.dispose();
       this.composer = null;
     }
+    if (this.composerTarget) {
+      this.composerTarget.dispose();
+      this.composerTarget = null;
+    }
   }
 
   private handleResize(): void {
-    if (this.disposed) return;
+    if (this.disposed || this.isPreRendering) return;
     const w = Math.max(1, this.container.clientWidth);
     const h = Math.max(1, this.container.clientHeight);
     if (w === this.width && h === this.height) return;
@@ -339,6 +474,7 @@ export class BattleViewport3D {
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(w, h, false);
     if (this.composer) {
+      this.composer.setPixelRatio(this.renderer.getPixelRatio());
       this.composer.setSize(w, h);
     }
     if (this.bloomPass) {
@@ -364,22 +500,45 @@ export class BattleViewport3D {
     this.vfx.setQuality(this.quality);
     this.vfx.loadEvents(log.events);
 
-    // Index shield hit & capital death timestamps for reactive visual feedback
+    // Index localized shield hits, hull breaches, module hits & capital death timestamps
     this.entityIdToIndex.clear();
-    this.shieldHitTimes.clear();
+    this.entityIndexToHero.clear();
+    this.shieldHitsByEntity.clear();
+    this.breachHitsByEntity.clear();
     this.capitalDeathTimes = [];
 
     for (let i = 0; i < log.entities.length; i++) {
       this.entityIdToIndex.set(log.entities[i].id, i);
     }
+
+    const pushIndexedHit = (
+      map: Map<string, IndexedHitRecord[]>,
+      entityId: string,
+      ev: BattleEvent,
+    ) => {
+      let list = map.get(entityId);
+      if (!list) {
+        list = [];
+        map.set(entityId, list);
+      }
+      const off = ev.localHitOffset;
+      const vec = off
+        ? new THREE.Vector3(off[0], off[1], off[2]).normalize()
+        : new THREE.Vector3(
+            ((hashStringSeed(ev.id) % 200) - 100) / 100,
+            (((hashStringSeed(ev.id) >> 8) % 200) - 100) / 100,
+            (((hashStringSeed(ev.id) >> 16) % 200) - 100) / 100,
+          ).normalize();
+      list.push({ time: ev.time, localOffset: vec, damage: ev.damage ?? 20 });
+    };
+
     for (const ev of log.events) {
       if (ev.type === 'shield_hit' && ev.targetId) {
-        let list = this.shieldHitTimes.get(ev.targetId);
-        if (!list) {
-          list = [];
-          this.shieldHitTimes.set(ev.targetId, list);
-        }
-        list.push(ev.time);
+        pushIndexedHit(this.shieldHitsByEntity, ev.targetId, ev);
+      } else if (ev.type === 'hull_breach' && ev.targetId) {
+        pushIndexedHit(this.breachHitsByEntity, ev.targetId, ev);
+      } else if ((ev.type === 'module_damaged' || ev.type === 'module_destroyed') && ev.actorId) {
+        pushIndexedHit(this.breachHitsByEntity, ev.actorId, ev);
       } else if (ev.type === 'capital_destroyed') {
         this.capitalDeathTimes.push(ev.time);
       }
@@ -392,6 +551,7 @@ export class BattleViewport3D {
       quat: new THREE.Quaternion(),
       hp: 0,
       shield: 0,
+      subsystems: [100, 100, 100, 100],
       alive: false,
       visible: false,
       cloaked: false,
@@ -401,13 +561,12 @@ export class BattleViewport3D {
     }));
 
     // Partition entities: InstancedMesh batches for drones & strikers (< 60 draw calls!),
-    // individual Hero Ship groups for gunships, cruisers, artillery, battleships, dreadnaughts, factories.
+    // individual Hero Ship rigs for gunships, cruisers, artillery, battleships, dreadnaughts, factories.
     const instancedBuckets = new Map<
       string,
       { factionId: FactionId; side: BattleSide; kind: 'drone' | 'striker'; indices: number[] }
     >();
 
-    // Count cloaking strikers to keep draw calls bounded even in extreme custom fleets
     let cloakingStrikerCount = 0;
     for (const meta of log.entities) {
       if (!meta.isDrone && meta.hullId === 'striker' && meta.specialId === 'cloaking_device') {
@@ -433,24 +592,30 @@ export class BattleViewport3D {
         }
         bucket.indices.push(i);
       } else {
-        const group = this.shipFactory.createHeroShip(meta.factionId, meta.hullId, meta.side);
+        const rig = this.shipFactory.createHeroShipRig(
+          meta.factionId,
+          meta.hullId,
+          meta.side,
+          meta.weaponId,
+          meta.specialId,
+          hashStringSeed(meta.id),
+        );
         const materials = this.shipFactory.getMaterials(meta.factionId, meta.side);
-        const primaryMesh = group.getObjectByName('hull_primary') as THREE.Mesh;
-        const secondaryMesh = group.getObjectByName('hull_secondary') as THREE.Mesh;
-        const emissiveMesh = group.getObjectByName('hull_emissive') as THREE.Mesh;
-        const shieldMesh = group.getObjectByName('shield_bubble') as THREE.Mesh;
-        group.visible = false;
-        this.fleetGroup.add(group);
-        this.heroBindings.push({
+        rig.group.visible = false;
+        this.fleetGroup.add(rig.group);
+        const binding: HeroEntityBinding = {
           entityIndex: i,
-          group,
-          primaryMesh,
-          secondaryMesh,
-          emissiveMesh,
-          shieldMesh,
+          rig,
           materials,
           lastMode: 'normal',
-        });
+          isCapital:
+            meta.hullId === 'battleship' ||
+            meta.hullId === 'dreadnaught' ||
+            meta.hullId === 'factory' ||
+            meta.hullId === 'cruiser',
+        };
+        this.heroBindings.push(binding);
+        this.entityIndexToHero.set(i, binding);
       }
     }
 
@@ -478,11 +643,13 @@ export class BattleViewport3D {
 
   private clearBattleScene(): void {
     for (const h of this.heroBindings) {
-      this.fleetGroup.remove(h.group);
-      // Dispose cloned per-ship shield material (shared geometries/materials live in ShipGeometryFactory)
-      (h.shieldMesh.material as THREE.Material).dispose();
+      this.fleetGroup.remove(h.rig.group);
+      for (const d of h.rig.disposables) {
+        d.dispose();
+      }
     }
     this.heroBindings = [];
+    this.entityIndexToHero.clear();
 
     for (const b of this.instancedBatches) {
       this.fleetGroup.remove(b.mesh);
@@ -492,6 +659,7 @@ export class BattleViewport3D {
 
     this.liveStates = [];
     this.vfx.reset();
+    this.explosionLight.intensity = 0;
   }
 
   public play(): void {
@@ -551,6 +719,11 @@ export class BattleViewport3D {
 
     const dprCap = q === 'low' ? 1 : q === 'medium' ? 1.5 : 2;
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, dprCap));
+    this.renderer.shadowMap.enabled = q === 'ultra';
+    this.shipFactory.configureRendererCapabilities(
+      Math.min(8, this.renderer.capabilities.getMaxAnisotropy()),
+      q === 'ultra',
+    );
     this.vfx.setQuality(q);
     this.initPostProcessing();
 
@@ -782,11 +955,239 @@ export class BattleViewport3D {
     }
   }
 
+  /**
+   * Cancels an active offline Ultra Pre-Render job cleanly.
+   */
+  public cancelPreRender(): void {
+    if (this.preRenderAbortController) {
+      this.preRenderAbortController.abort();
+    }
+  }
+
+  /**
+   * Deterministic offline frame-by-frame Ultra Pre-Render pipeline.
+   * Renders every frame at exact fixed timestep (zero dropped frames regardless of GPU speed)
+   * with 8x MSAA HalfFloat HDR, directional shadows, maximum VFX density, and WebCodecs VP9 encoding.
+   */
+  public async preRenderUltraClip(
+    options: UltraPreRenderOptions,
+    onProgress?: (p: UltraPreRenderProgress) => void,
+  ): Promise<UltraPreRenderResult> {
+    if (!this.log || !this.script) {
+      throw new Error('No hay batalla cargada para pre-renderizar.');
+    }
+    if (this.isPreRendering || this.activeExport) {
+      throw new Error('Ya hay un pre-render o exportación en curso.');
+    }
+
+    const outW = options.width - (options.width % 2);
+    const outH = options.height - (options.height % 2);
+    const fps = clamp(Math.round(options.fps), 24, 60);
+    const frameDt = 1 / fps;
+
+    // Fallback gracefully to realtime WebM if WebCodecs is unavailable
+    if (!DeterministicWebMEncoder.isSupported()) {
+      const blob = await this.exportClipWebM((pct) => {
+        onProgress?.({
+          frame: pct,
+          totalFrames: 100,
+          pct,
+          elapsedSec: 0,
+          etaSec: 0,
+          simTimeSec: (pct / 100) * (this.log?.duration ?? 0),
+        });
+      });
+      const dur = this.log.duration;
+      const samples = Math.max(2, Math.ceil(dur * 10) + 1);
+      const timeline = new Float32Array(samples);
+      for (let i = 0; i < samples; i++) {
+        timeline[i] = Math.min(dur, i / 10);
+      }
+      return { blob, durationSec: dur, width: this.width, height: this.height, fps: 30, videoToSimTimeline: timeline };
+    }
+
+    const abortCtrl = new AbortController();
+    this.preRenderAbortController = abortCtrl;
+    this.isPreRendering = true;
+
+    // Save current viewport state
+    const prevPlaying = this.playing;
+    const prevTime = this.timeSec;
+    const prevSpeed = this.speed;
+    const prevMode = this.cameraMode;
+    const prevQuality = this.quality;
+    const prevFocus = this.focusEntityId;
+    const prevSelected = this.selectedEntityId;
+    const prevWidth = this.width;
+    const prevHeight = this.height;
+    const prevPixelRatio = this.renderer.getPixelRatio();
+
+    const encoder = new DeterministicWebMEncoder({
+      width: outW,
+      height: outH,
+      fps,
+      bitrate: options.bitrate,
+    });
+
+    try {
+      await encoder.init();
+
+      // Switch into dedicated offline Ultra master configuration
+      this.playing = false;
+      this.cameraMode = 'cinematic';
+      this.focusEntityId = null;
+      this.selectedEntityId = null;
+      this.selectionReticle.visible = false;
+      this.speed = 1.0;
+      this.lastShotId = null;
+      this.quality = 'ultra';
+      this.vfx.setQuality('ultra');
+      this.vfx.setPreRenderBoost(true);
+      this.renderer.shadowMap.enabled = true;
+      this.renderer.setPixelRatio(1);
+      this.width = outW;
+      this.height = outH;
+      this.camera.aspect = outW / outH;
+      this.camera.updateProjectionMatrix();
+      this.renderer.setSize(outW, outH, false);
+      this.initPostProcessing(outW, outH, 8);
+      if (prevQuality !== 'ultra') {
+        this.environment.build(this.scene, this.renderer, this.log.setup, 'ultra');
+      }
+
+      // Pre-compute exact deterministic simTime per video frame (accounting for slow-mo shots!)
+      const simTimes: number[] = [];
+      let simT = 0;
+      const maxDuration = this.log.duration;
+      const safetyCapFrames = Math.ceil(maxDuration * fps * 3.2) + fps * 2;
+      while (simT < maxDuration - 1e-4 && simTimes.length < safetyCapFrames) {
+        simTimes.push(simT);
+        const shot = this.getActiveShot(simT);
+        const slowMo =
+          shot && shot.slowMoFactor < 1.0 ? clamp(shot.slowMoFactor, 0.22, 1.0) : 1.0;
+        simT = Math.min(maxDuration, simT + frameDt * slowMo);
+      }
+      simTimes.push(maxDuration);
+
+      const totalFrames = simTimes.length;
+      const renderedDurationSec = totalFrames / fps;
+      const timelineBins = Math.max(2, Math.ceil(renderedDurationSec * 10) + 1);
+      const videoToSimTimeline = new Float32Array(timelineBins);
+      for (let b = 0; b < timelineBins; b++) {
+        const fIdx = Math.min(totalFrames - 1, Math.floor((b / 10) * fps));
+        videoToSimTimeline[b] = simTimes[fIdx];
+      }
+
+      const startWall = performance.now();
+      for (let i = 0; i < totalFrames; i++) {
+        if (abortCtrl.signal.aborted || this.disposed) {
+          throw new Error('Pre-renderizado cancelado por el usuario.');
+        }
+
+        const t = simTimes[i];
+        this.timeSec = t;
+        this.evaluateAtTime(t, frameDt, i === 0);
+        this.renderScene();
+
+        await encoder.addCanvasFrame(this.renderer.domElement);
+
+        if (i % 3 === 0 || i === totalFrames - 1) {
+          const elapsedSec = (performance.now() - startWall) / 1000;
+          const framesDone = i + 1;
+          const avgPerFrame = elapsedSec / framesDone;
+          const etaSec = Math.max(0, (totalFrames - framesDone) * avgPerFrame);
+          onProgress?.({
+            frame: framesDone,
+            totalFrames,
+            pct: Math.min(99, Math.round((framesDone / totalFrames) * 100)),
+            elapsedSec,
+            etaSec,
+            simTimeSec: t,
+          });
+          await new Promise((r) => setTimeout(r, 0));
+        }
+      }
+
+      const blob = await encoder.finalize();
+      onProgress?.({
+        frame: totalFrames,
+        totalFrames,
+        pct: 100,
+        elapsedSec: (performance.now() - startWall) / 1000,
+        etaSec: 0,
+        simTimeSec: maxDuration,
+      });
+
+      return {
+        blob,
+        durationSec: renderedDurationSec,
+        width: outW,
+        height: outH,
+        fps,
+        videoToSimTimeline,
+      };
+    } catch (err) {
+      encoder.abort();
+      throw err;
+    } finally {
+      this.isPreRendering = false;
+      this.preRenderAbortController = null;
+      this.vfx.setPreRenderBoost(false);
+
+      if (!this.disposed) {
+        this.quality = prevQuality;
+        this.vfx.setQuality(prevQuality);
+        this.renderer.shadowMap.enabled = prevQuality === 'ultra';
+        this.renderer.setPixelRatio(prevPixelRatio);
+        this.width = Math.max(1, this.container.clientWidth || prevWidth);
+        this.height = Math.max(1, this.container.clientHeight || prevHeight);
+        this.camera.aspect = this.width / this.height;
+        this.camera.updateProjectionMatrix();
+        this.renderer.setSize(this.width, this.height, false);
+        this.initPostProcessing();
+        if (prevQuality !== 'ultra' && this.log) {
+          this.environment.build(this.scene, this.renderer, this.log.setup, prevQuality);
+        }
+
+        this.cameraMode = prevMode;
+        this.focusEntityId = prevFocus;
+        this.selectedEntityId = prevSelected;
+        this.speed = prevSpeed;
+        this.playing = prevPlaying;
+        this.lastShotId = null;
+        this.seek(prevTime);
+      }
+    }
+  }
+
+  /**
+   * Computes Battle Scan projected markers and active shot at a given simulation time
+   * without advancing live playback — enables interactive Battle Scan over pre-rendered video!
+   */
+  public syncExternalPlaybackTime(simTimeSec: number): {
+    shot: CameraShot | null;
+    markers: ProjectedShipMarker[];
+  } {
+    if (!this.log) return { shot: null, markers: [] };
+    const clamped = clamp(simTimeSec, 0, this.log.duration);
+    this.timeSec = clamped;
+    this.interpolateSnapshots(clamped);
+    this.updateCamera(clamped, 1 / 60, true);
+    const shot = this.getActiveShot(clamped);
+    const markers = this.buildProjectedMarkers();
+    return { shot, markers };
+  }
+
   private tickLoop(timestamp: number): void {
     if (this.disposed) return;
 
     const rawDt = Math.min(0.06, Math.max(0.001, (timestamp - this.lastRafTimestamp) / 1000));
     this.lastRafTimestamp = timestamp;
+
+    if (this.isPreRendering) {
+      this.rafId = requestAnimationFrame((ts) => this.tickLoop(ts));
+      return;
+    }
 
     if (this.log) {
       const currentShot = this.getActiveShot(this.timeSec);
@@ -872,20 +1273,96 @@ export class BattleViewport3D {
     if (!this.log) return;
 
     this.interpolateSnapshots(t);
+    this.updateCamera(t, dt, snapCamera);
+
+    // Begin VFX frame with live camera orientation for crisp billboards (flares & smoke)
+    this.vfx.beginFrame(this.camera.quaternion);
     this.syncShipVisuals(t);
     this.updateSelectionReticle(t);
     this.environment.update(t);
 
-    this.vfx.update(t, (entityId, out) => {
-      const idx = this.entityIdToIndex.get(entityId);
-      if (idx === undefined) return false;
-      const st = this.liveStates[idx];
-      if (!st || !st.hasSeenAlive) return false;
-      out.copy(st.alive ? st.pos : st.lastAlivePos);
-      return true;
-    });
+    this.vfx.update(
+      t,
+      {
+        getEntityPos: (entityId, out) => {
+          const idx = this.entityIdToIndex.get(entityId);
+          if (idx === undefined) return false;
+          const st = this.liveStates[idx];
+          if (!st || !st.hasSeenAlive) return false;
+          out.copy(st.alive ? st.pos : st.lastAlivePos);
+          return true;
+        },
+        getMuzzlePos: (entityId, seed, out) => {
+          const idx = this.entityIdToIndex.get(entityId);
+          if (idx === undefined) return false;
+          const st = this.liveStates[idx];
+          if (!st || !st.hasSeenAlive) return false;
+          const hero = this.entityIndexToHero.get(idx);
+          if (hero && hero.rig.muzzleLocalPositions.length > 0 && st.alive) {
+            const muzzles = hero.rig.muzzleLocalPositions;
+            const localMuzzle = muzzles[Math.abs(seed) % muzzles.length];
+            out.copy(localMuzzle).applyQuaternion(st.quat).add(st.pos);
+            return true;
+          }
+          out.copy(st.alive ? st.pos : st.lastAlivePos);
+          return true;
+        },
+        getSurfaceHitPos: (targetId, localOffset, fromWorld, out) => {
+          const idx = this.entityIdToIndex.get(targetId);
+          if (idx === undefined) return false;
+          const st = this.liveStates[idx];
+          if (!st || !st.hasSeenAlive) return false;
+          const center = st.alive ? st.pos : st.lastAlivePos;
+          const hero = this.entityIndexToHero.get(idx);
+          if (hero) {
+            const ext = hero.rig.halfExtents;
+            if (localOffset) {
+              this.tmpVec3.set(
+                localOffset[0] * ext.x * 0.92,
+                localOffset[1] * ext.y * 0.92,
+                localOffset[2] * ext.z * 0.92,
+              );
+              out.copy(this.tmpVec3).applyQuaternion(st.quat).add(center);
+              return true;
+            }
+            // Project incoming ray from shooter onto target hull ellipsoid
+            this.tmpVec3.subVectors(fromWorld, center);
+            if (this.tmpVec3.lengthSq() > 1e-4) {
+              this.tmpVec3.normalize();
+              this.tmpInvQuat.copy(st.quat).invert();
+              this.tmpVec3.applyQuaternion(this.tmpInvQuat);
+              this.tmpVec3.set(
+                this.tmpVec3.x * ext.x * 0.92,
+                this.tmpVec3.y * ext.y * 0.92,
+                this.tmpVec3.z * ext.z * 0.92,
+              );
+              out.copy(this.tmpVec3).applyQuaternion(st.quat).add(center);
+              return true;
+            }
+          }
+          out.copy(center);
+          return true;
+        },
+      },
+      this.camera.quaternion,
+      false,
+    );
+    this.vfx.flushPools();
 
-    this.updateCamera(t, dt, snapCamera);
+    // Update transient dynamic explosion PointLight & cinematic chromatic kick
+    const flash = this.vfx.lastExplosionFlash;
+    if (flash.active && flash.intensity > 0.01) {
+      this.explosionLight.position.copy(flash.position);
+      this.explosionLight.color.copy(flash.color);
+      this.explosionLight.intensity = flash.intensity * 180;
+    } else {
+      this.explosionLight.intensity = 0;
+    }
+
+    if (this.gradePass) {
+      this.gradePass.uniforms.uTime.value = t;
+      this.gradePass.uniforms.uChromatic.value = 0.0007 + (flash.active ? flash.intensity * 0.0045 : 0);
+    }
   }
 
   private interpolateSnapshots(t: number): void {
@@ -963,6 +1440,22 @@ export class BattleViewport3D {
 
       live.hp = a.hp + (b.hp - a.hp) * alpha;
       live.shield = a.shield + (b.shield - a.shield) * alpha;
+      if (a.subsystems && b.subsystems) {
+        live.subsystems[0] = Math.round(a.subsystems[0] + (b.subsystems[0] - a.subsystems[0]) * alpha);
+        live.subsystems[1] = Math.round(a.subsystems[1] + (b.subsystems[1] - a.subsystems[1]) * alpha);
+        live.subsystems[2] = Math.round(a.subsystems[2] + (b.subsystems[2] - a.subsystems[2]) * alpha);
+        live.subsystems[3] = Math.round(a.subsystems[3] + (b.subsystems[3] - a.subsystems[3]) * alpha);
+      } else if (a.subsystems) {
+        live.subsystems[0] = a.subsystems[0];
+        live.subsystems[1] = a.subsystems[1];
+        live.subsystems[2] = a.subsystems[2];
+        live.subsystems[3] = a.subsystems[3];
+      } else {
+        live.subsystems[0] = 100;
+        live.subsystems[1] = 100;
+        live.subsystems[2] = 100;
+        live.subsystems[3] = 100;
+      }
       live.targetId = alpha < 0.5 ? a.targetId : b.targetId;
       live.cloaked = alpha < 0.5 ? a.cloaked : b.cloaked;
       live.hacked = alpha < 0.5 ? a.hacked : b.hacked;
@@ -975,9 +1468,11 @@ export class BattleViewport3D {
         live.lastAlivePos.copy(live.pos);
       }
 
-      // Brief 0.16s shrink-out flash right at deathTime before hiding
+      // Keep hero ships visible during their 4.8s multi-stage breakup animation; instanced drones fade in 0.22s
+      const isHero = this.entityIndexToHero.has(i);
+      const deathWindow = isHero ? 4.8 : 0.22;
       const inDeathFade =
-        meta.deathTime !== null && t >= meta.deathTime && t <= meta.deathTime + 0.16;
+        meta.deathTime !== null && t >= meta.deathTime && t <= meta.deathTime + deathWindow;
       live.visible = isAlive || inDeathFade;
     }
   }
@@ -1002,35 +1497,78 @@ export class BattleViewport3D {
     const log = this.log;
     if (!log) return;
 
-    // 1. Update Hero Ships
+    const SUB_ORDER: readonly SubsystemId[] = ['engines', 'weapons', 'shields', 'special'];
+
+    // 1. Update Modular Hero Ships (turrets, plumes, localized hull breaches, subsystems, hex shields, capital breakup)
     for (const h of this.heroBindings) {
       const meta = log.entities[h.entityIndex];
       const live = this.liveStates[h.entityIndex];
+      const rig = h.rig;
 
       if (!live.visible) {
-        h.group.visible = false;
+        rig.group.visible = false;
         continue;
       }
 
-      h.group.visible = true;
-      h.group.position.copy(live.pos);
-      h.group.quaternion.copy(live.quat);
+      rig.group.visible = true;
+      const anchorPos = live.alive ? live.pos : live.lastAlivePos;
+      rig.group.position.copy(anchorPos);
+      rig.group.quaternion.copy(live.quat);
 
-      // Warp-in stretch & death collapse
+      // Multi-stage destruction breakup vs alive warp-in
+      const deathAge = meta.deathTime !== null && t >= meta.deathTime ? t - meta.deathTime : -1;
+      if (deathAge >= 0) {
+        const preRuptureDur = h.isCapital ? 0.55 : 0.2;
+        rig.shieldMesh.visible = false;
+        for (const p of rig.thrusterPlumes) p.mesh.visible = false;
+
+        if (deathAge < preRuptureDur) {
+          // Stage 1: Violent pre-rupture shudder & molten internal glow
+          rig.hullGroup.visible = true;
+          rig.breakupGroup.visible = false;
+          const shake = Math.sin(deathAge * 75 + h.entityIndex) * 0.45 * (h.isCapital ? 1.5 : 0.6);
+          rig.group.position.x += shake;
+          rig.group.position.y += Math.cos(deathAge * 63) * 0.3;
+          rig.group.scale.setScalar(1.0);
+        } else {
+          // Stage 2: Structural hull fracture — intact hull splits into 4 drifting tumbling hulk sections!
+          rig.hullGroup.visible = false;
+          rig.breakupGroup.visible = true;
+          rig.group.scale.setScalar(1.0);
+          const driftAge = deathAge - preRuptureDur;
+          const fadeOut = clamp(1 - (driftAge - 3.0) / 1.25, 0.01, 1.0);
+          const spreadSpeed = Math.max(2.6, meta.radius * 0.72);
+          for (let c = 0; c < rig.breakupMeshes.length; c++) {
+            const chunk = rig.breakupMeshes[c];
+            chunk.mesh.position.copy(chunk.driftDir).multiplyScalar(driftAge * spreadSpeed * (1 - 0.1 * Math.min(driftAge, 3.5)));
+            chunk.mesh.quaternion.setFromAxisAngle(chunk.rotAxis, driftAge * chunk.rotSpeed);
+            chunk.mesh.scale.setScalar(fadeOut);
+
+            // Emit burning smoke/embers from drifting capital hull chunks
+            if (h.isCapital && driftAge < 3.4) {
+              this.tmpVec.copy(chunk.mesh.position).applyQuaternion(live.quat).add(anchorPos);
+              this.tmpVec2.copy(chunk.driftDir).applyQuaternion(live.quat).normalize();
+              this.vfx.emitDamageVent(this.tmpVec, this.tmpVec2, t, h.entityIndex * 31 + c * 17, 1.05 * fadeOut, driftAge < 2.2);
+            }
+          }
+        }
+        continue;
+      }
+
+      // Ship is alive: ensure intact hull visible & breakup hidden
+      rig.hullGroup.visible = true;
+      rig.breakupGroup.visible = false;
+
       const warpAge = t - meta.spawnTime;
       if (warpAge >= 0 && warpAge < 0.45) {
         const wu = warpAge / 0.45;
         const ease = 1 - Math.pow(1 - wu, 3);
-        h.group.scale.set(0.45 + 0.55 * ease, 0.45 + 0.55 * ease, 3.0 - 2.0 * ease);
-      } else if (meta.deathTime !== null && t >= meta.deathTime) {
-        const du = clamp((t - meta.deathTime) / 0.16, 0, 1);
-        const s = Math.max(0.01, 1 - du);
-        h.group.scale.setScalar(s);
+        rig.group.scale.set(0.45 + 0.55 * ease, 0.45 + 0.55 * ease, 3.0 - 2.0 * ease);
       } else {
-        h.group.scale.setScalar(1);
+        rig.group.scale.setScalar(1);
       }
 
-      // Cloaked / Hacked material mode
+      // Cloaked / Hacked material mode on core hull
       const hackFlicker = live.hacked && Math.sin(t * 38 + h.entityIndex) > 0;
       const desiredMode: 'normal' | 'cloaked' | 'hacked' = live.cloaked
         ? 'cloaked'
@@ -1041,29 +1579,103 @@ export class BattleViewport3D {
       if (desiredMode !== h.lastMode) {
         h.lastMode = desiredMode;
         if (desiredMode === 'cloaked') {
-          h.primaryMesh.material = h.materials.cloaked;
-          h.secondaryMesh.material = h.materials.cloaked;
-          h.emissiveMesh.material = h.materials.cloaked;
+          rig.primaryMesh.material = h.materials.cloaked;
+          rig.secondaryMesh.material = h.materials.cloaked;
+          rig.emissiveMesh.material = h.materials.cloaked;
         } else if (desiredMode === 'hacked') {
-          h.primaryMesh.material = h.materials.hacked;
-          h.secondaryMesh.material = h.materials.secondary;
-          h.emissiveMesh.material = h.materials.hacked;
+          rig.primaryMesh.material = h.materials.hacked;
+          rig.secondaryMesh.material = h.materials.secondary;
+          rig.emissiveMesh.material = h.materials.hacked;
         } else {
-          h.primaryMesh.material = h.materials.primary;
-          h.secondaryMesh.material = h.materials.secondary;
-          h.emissiveMesh.material = h.materials.emissive;
+          rig.primaryMesh.material = h.materials.primary;
+          rig.secondaryMesh.material = h.materials.secondary;
+          rig.emissiveMesh.material = h.materials.emissive;
         }
       }
 
-      // Shield hit bubble flash
-      const shieldGlow = this.getRecentShieldFlash(meta.id, t);
-      const shieldMat = h.shieldMesh.material as THREE.MeshBasicMaterial;
-      if (shieldGlow > 0.01 && live.shield > 0) {
-        h.shieldMesh.visible = true;
-        shieldMat.opacity = shieldGlow * 0.42;
-      } else {
-        h.shieldMesh.visible = false;
+      // Animated GLSL Engine Thruster Plumes (dim/flicker/extinguish as engines subsystem degrades)
+      const engPct = live.subsystems[0];
+      const engRatio = engPct / 100;
+      for (let pIdx = 0; pIdx < rig.thrusterPlumes.length; pIdx++) {
+        const plume = rig.thrusterPlumes[pIdx];
+        if (live.cloaked || engPct <= 0) {
+          plume.mesh.visible = false;
+        } else {
+          plume.mesh.visible = true;
+          const damageFlicker =
+            engPct <= 50 ? (Math.sin(t * 27 + h.entityIndex + pIdx * 3) > -0.35 ? 0.55 : 0.12) : 1.0;
+          const intensity = (0.35 + 0.65 * engRatio) * damageFlicker;
+          plume.material.uniforms.uTime.value = t + h.entityIndex * 0.7;
+          plume.material.uniforms.uIntensity.value = intensity;
+          plume.mesh.scale.z = plume.baseScaleZ * (0.45 + 0.65 * engRatio) * (0.9 + 0.1 * Math.sin(t * 20 + pIdx));
+        }
       }
+
+      // Articulated Weapon Turret Tracking toward current target
+      const wepPct = live.subsystems[1];
+      if (rig.turretPivots.length > 0) {
+        let targetWorld: THREE.Vector3 | null = null;
+        if (live.targetId && wepPct > 0) {
+          const tIdx = this.entityIdToIndex.get(live.targetId);
+          if (tIdx !== undefined && this.liveStates[tIdx]?.alive) {
+            targetWorld = this.liveStates[tIdx].pos;
+          }
+        }
+        if (targetWorld) {
+          this.tmpInvQuat.copy(live.quat).invert();
+          this.tmpVec.subVectors(targetWorld, live.pos).applyQuaternion(this.tmpInvQuat);
+          const yaw = Math.atan2(this.tmpVec.x, Math.max(0.1, this.tmpVec.z));
+          const pitch = clamp(-Math.atan2(this.tmpVec.y, Math.hypot(this.tmpVec.x, this.tmpVec.z)), -0.45, 0.45);
+          for (const pivot of rig.turretPivots) {
+            pivot.rotation.set(pitch, clamp(yaw, -1.6, 1.6), 0);
+          }
+        } else if (wepPct <= 0) {
+          // Destroyed turrets sag at a broken angle
+          for (let ti = 0; ti < rig.turretPivots.length; ti++) {
+            rig.turretPivots[ti].rotation.set(0.32, (ti % 2 === 0 ? 1 : -1) * 0.55, 0.24);
+          }
+        }
+      }
+
+      // Subsystem Visual Damage & Localized Spark/Smoke Venting
+      for (let sIdx = 0; sIdx < 4; sIdx++) {
+        const subId = SUB_ORDER[sIdx];
+        const subMod = rig.subsystems[subId];
+        const pct = live.subsystems[sIdx];
+        const nextState: 'intact' | 'damaged' | 'destroyed' =
+          pct <= 0 ? 'destroyed' : pct <= 50 ? 'damaged' : 'intact';
+
+        if (nextState !== subMod.state) {
+          subMod.state = nextState;
+          const isCharred = nextState === 'destroyed';
+          for (const m of subMod.meshes) {
+            m.material = isCharred ? h.materials.charred : h.materials.secondary;
+          }
+          for (const em of subMod.emissiveMeshes) {
+            em.material = isCharred ? h.materials.charred : h.materials.emissive;
+          }
+        }
+
+        // Emit continuous deterministic smoke & sparks from damaged/destroyed subsystem hardpoints
+        if (nextState !== 'intact' && !live.cloaked) {
+          this.tmpVec.copy(subMod.localAnchor).applyQuaternion(live.quat).add(live.pos);
+          this.tmpVec2.copy(subMod.localAnchor).normalize().applyQuaternion(live.quat);
+          this.vfx.emitDamageVent(
+            this.tmpVec,
+            this.tmpVec2,
+            t,
+            h.entityIndex * 43 + sIdx * 11,
+            nextState === 'destroyed' ? 1.1 : 0.65,
+            nextState === 'destroyed',
+          );
+        }
+      }
+
+      // Localized Molten Hull Breach / Scorch Crater Decals + Persistent Fire/Smoke Venting
+      this.syncHeroBreachDecals(h, meta, live, t);
+
+      // Triplanar Hex-Ripple Energy Shield Shader
+      this.syncHeroHexShield(h, meta, live, t);
     }
 
     // 2. Update InstancedMesh Batches (Drones & Strikers)
@@ -1085,7 +1697,7 @@ export class BattleViewport3D {
           const ease = 1 - Math.pow(1 - wu, 3);
           this.tmpScale.set(0.5 + 0.5 * ease, 0.5 + 0.5 * ease, 2.8 - 1.8 * ease);
         } else if (meta.deathTime !== null && t >= meta.deathTime) {
-          const s = Math.max(0.01, 1 - clamp((t - meta.deathTime) / 0.16, 0, 1));
+          const s = Math.max(0.01, 1 - clamp((t - meta.deathTime) / 0.22, 0, 1));
           this.tmpScale.setScalar(s);
         } else {
           this.tmpScale.set(1, 1, 1);
@@ -1111,27 +1723,122 @@ export class BattleViewport3D {
     }
   }
 
-  private getRecentShieldFlash(entityId: string, t: number): number {
-    const times = this.shieldHitTimes.get(entityId);
-    if (!times || times.length === 0) return 0;
+  private syncHeroBreachDecals(
+    h: HeroEntityBinding,
+    meta: BattleEntityMeta,
+    live: LiveEntityState,
+    t: number,
+  ): void {
+    const hits = this.breachHitsByEntity.get(meta.id);
+    const decals = h.rig.breachDecals;
+    if (!hits || hits.length === 0 || live.cloaked) {
+      for (let i = 0; i < decals.length; i++) decals[i].mesh.visible = false;
+      return;
+    }
+
+    // Count how many breaches have occurred up to time t
+    let activeCount = 0;
+    while (activeCount < hits.length && hits[activeCount].time <= t) {
+      activeCount++;
+    }
+
+    const startIdx = Math.max(0, activeCount - decals.length);
+    const ext = h.rig.halfExtents;
+    let slotIdx = 0;
+
+    for (let i = startIdx; i < activeCount && slotIdx < decals.length; i++, slotIdx++) {
+      const hit = hits[i];
+      const slot = decals[slotIdx];
+      const age = t - hit.time;
+
+      // Project unit localOffset onto hull surface ellipsoid
+      slot.localNormal.copy(hit.localOffset).normalize();
+      slot.localPos.set(
+        slot.localNormal.x * ext.x * 0.94,
+        slot.localNormal.y * ext.y * 0.94,
+        slot.localNormal.z * ext.z * 0.94,
+      );
+
+      const decalScale = clamp(meta.radius * (0.24 + Math.min(0.22, hit.damage / Math.max(40, meta.maxHp) * 1.4)), 0.8, meta.radius * 0.52);
+      slot.mesh.visible = true;
+      slot.mesh.position.copy(slot.localPos);
+      slot.mesh.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), slot.localNormal);
+      slot.mesh.scale.set(decalScale, decalScale, 1);
+      slot.material.uniforms.uAge.value = age;
+      slot.material.uniforms.uTime.value = t;
+
+      // Persistent smoke & molten fire venting from the 3 most recent/severe hull breaches
+      if (i >= activeCount - 3 && age < 22) {
+        this.tmpVec.copy(slot.localPos).applyQuaternion(live.quat).add(live.pos);
+        this.tmpVec2.copy(slot.localNormal).applyQuaternion(live.quat).normalize();
+        const cool = clamp(1 - age / 24, 0.35, 1.0);
+        this.vfx.emitDamageVent(this.tmpVec, this.tmpVec2, t, h.entityIndex * 97 + i * 13, 0.85 * cool, age < 10);
+      }
+    }
+
+    for (let i = slotIdx; i < decals.length; i++) {
+      decals[i].mesh.visible = false;
+    }
+  }
+
+  private syncHeroHexShield(
+    h: HeroEntityBinding,
+    meta: BattleEntityMeta,
+    live: LiveEntityState,
+    t: number,
+  ): void {
+    const rig = h.rig;
+    const hits = this.shieldHitsByEntity.get(meta.id);
+    if (!hits || hits.length === 0 || live.shield <= 0.1 || live.cloaked) {
+      rig.shieldMesh.visible = false;
+      return;
+    }
 
     // Binary search last hit <= t
     let lo = 0;
-    let hi = times.length - 1;
+    let hi = hits.length - 1;
     let best = -1;
     while (lo <= hi) {
       const mid = (lo + hi) >>> 1;
-      if (times[mid] <= t) {
+      if (hits[mid].time <= t) {
         best = mid;
         lo = mid + 1;
       } else {
         hi = mid - 1;
       }
     }
-    if (best < 0) return 0;
-    const age = t - times[best];
-    if (age < 0 || age > 0.36) return 0;
-    return 1 - age / 0.36;
+
+    if (best < 0 || t - hits[best].time > 1.35) {
+      rig.shieldMesh.visible = false;
+      return;
+    }
+
+    const posArr = rig.shieldMaterial.uniforms.uHitPos.value as THREE.Vector3[];
+    const ageArr = rig.shieldMaterial.uniforms.uHitAge.value as number[];
+    let activeHits = 0;
+
+    for (let k = 0; k < MAX_SHIELD_HITS; k++) {
+      const idx = best - k;
+      if (idx >= 0) {
+        const age = t - hits[idx].time;
+        if (age >= 0 && age <= 1.35) {
+          posArr[k].copy(hits[idx].localOffset);
+          ageArr[k] = age;
+          activeHits++;
+          continue;
+        }
+      }
+      ageArr[k] = -1;
+    }
+
+    if (activeHits > 0) {
+      rig.shieldMesh.visible = true;
+      rig.shieldMaterial.uniforms.uTime.value = t;
+      rig.shieldMaterial.uniforms.uShieldRatio.value =
+        meta.maxShield > 0 ? clamp(live.shield / meta.maxShield, 0, 1) : 1;
+    } else {
+      rig.shieldMesh.visible = false;
+    }
   }
 
   private updateSelectionReticle(t: number): void {
@@ -1567,6 +2274,9 @@ export class BattleViewport3D {
       targetEntityId,
       damageDealt: meta.totalDamageDealt,
       kills: meta.kills,
+      subsystems: meta.isDrone
+        ? undefined
+        : [st.subsystems[0], st.subsystems[1], st.subsystems[2], st.subsystems[3]],
     };
   }
 
@@ -1597,6 +2307,7 @@ export class BattleViewport3D {
     if (this.activeExport) {
       this.finishExport(new Error('Viewport disposed during video export.'));
     }
+    this.cancelPreRender();
 
     if (this.rafId !== null) {
       cancelAnimationFrame(this.rafId);

@@ -463,16 +463,32 @@ export class SpaceEnvironment {
       Math.sin(sunAzimuth),
     ).normalize();
 
-    const keyLight = new THREE.DirectionalLight(0xfff4e0, 2.85);
-    keyLight.position.copy(sunDir).multiplyScalar(900);
+    const keyLight = new THREE.DirectionalLight(0xfff4e0, 3.15);
+    keyLight.position.copy(sunDir).multiplyScalar(420);
+    if (quality === 'ultra') {
+      keyLight.castShadow = true;
+      keyLight.shadow.mapSize.set(2048, 2048);
+      keyLight.shadow.camera.near = 60;
+      keyLight.shadow.camera.far = 960;
+      keyLight.shadow.camera.left = -260;
+      keyLight.shadow.camera.right = 260;
+      keyLight.shadow.camera.top = 190;
+      keyLight.shadow.camera.bottom = -190;
+      keyLight.shadow.bias = -0.0004;
+      keyLight.shadow.normalBias = 0.045;
+    }
     this.group.add(keyLight);
 
-    const rimLight = new THREE.DirectionalLight(0x6fb1ff, 1.05);
+    const rimLight = new THREE.DirectionalLight(0x7cc4ff, 1.35);
     rimLight.position.copy(sunDir).multiplyScalar(-750);
     rimLight.position.y = -240;
     this.group.add(rimLight);
 
-    const hemiLight = new THREE.HemisphereLight(0x9ac5f4, 0x1a2234, 0.68);
+    const fillLight = new THREE.DirectionalLight(0xffb470, 0.52);
+    fillLight.position.set(-sunDir.z * 500, 180, sunDir.x * 500);
+    this.group.add(fillLight);
+
+    const hemiLight = new THREE.HemisphereLight(0x9ac5f4, 0x131b2b, 0.65);
     this.group.add(hemiLight);
 
     // Distant Star Flare Sprite
@@ -568,28 +584,56 @@ export class SpaceEnvironment {
     this.group.add(planetGroup);
     scene.add(this.group);
 
-    // 5. Procedural PMREM Environment Map for crisp metallic spacecraft sheen (safe fallback)
+    // 5. True HDR Procedural Space IBL (PMREMGenerator) for movie-grade metallic specular highlights
     try {
       const pmrem = new THREE.PMREMGenerator(renderer);
       const envScene = new THREE.Scene();
-      const envSphere = new THREE.Mesh(
-        new THREE.SphereGeometry(20, 16, 12),
-        new THREE.MeshBasicMaterial({ map: skyTex, side: THREE.BackSide }),
-      );
-      envScene.add(envSphere);
-      const envSun = new THREE.Mesh(
-        new THREE.SphereGeometry(2.5, 8, 8),
-        new THREE.MeshBasicMaterial({ color: 0xfff4df }),
-      );
-      envSun.position.copy(sunDir).multiplyScalar(14);
-      envScene.add(envSun);
+      const envDisposables: Array<{ dispose: () => void }> = [];
 
-      this.envRenderTarget = pmrem.fromScene(envScene, 0.04);
+      const envSphereGeo = new THREE.SphereGeometry(24, 20, 14);
+      const envSphereMat = new THREE.MeshBasicMaterial({ map: skyTex, side: THREE.BackSide });
+      envScene.add(new THREE.Mesh(envSphereGeo, envSphereMat));
+      envDisposables.push(envSphereGeo, envSphereMat);
+
+      // High-dynamic-range key star disk (>1.0 luminance creates sharp metallic edge glints)
+      const hdrSunCol = new THREE.Color().setRGB(16.0, 13.8, 10.5);
+      const envSunGeo = new THREE.SphereGeometry(2.8, 12, 12);
+      const envSunMat = new THREE.MeshBasicMaterial({ color: hdrSunCol, toneMapped: false });
+      const envSun = new THREE.Mesh(envSunGeo, envSunMat);
+      envSun.position.copy(sunDir).multiplyScalar(16);
+      envScene.add(envSun);
+      envDisposables.push(envSunGeo, envSunMat);
+
+      // Colored HDR nebula bounce panels for rich rim reflections on shadowed hull armor
+      const coolBounceGeo = new THREE.PlaneGeometry(18, 12);
+      const coolBounceMat = new THREE.MeshBasicMaterial({
+        color: new THREE.Color().setRGB(0.85, 1.55, 2.75),
+        side: THREE.DoubleSide,
+        toneMapped: false,
+      });
+      const coolBounce = new THREE.Mesh(coolBounceGeo, coolBounceMat);
+      coolBounce.position.copy(sunDir).multiplyScalar(-15);
+      coolBounce.lookAt(0, 0, 0);
+      envScene.add(coolBounce);
+      envDisposables.push(coolBounceGeo, coolBounceMat);
+
+      const warmBounceGeo = new THREE.PlaneGeometry(14, 9);
+      const warmBounceMat = new THREE.MeshBasicMaterial({
+        color: new THREE.Color().setRGB(2.1, 1.15, 0.55),
+        side: THREE.DoubleSide,
+        toneMapped: false,
+      });
+      const warmBounce = new THREE.Mesh(warmBounceGeo, warmBounceMat);
+      warmBounce.position.set(-sunDir.z * 14, -5, sunDir.x * 14);
+      warmBounce.lookAt(0, 0, 0);
+      envScene.add(warmBounce);
+      envDisposables.push(warmBounceGeo, warmBounceMat);
+
+      this.envRenderTarget = pmrem.fromScene(envScene, 0.025);
       scene.environment = this.envRenderTarget.texture;
-      envSphere.geometry.dispose();
-      (envSphere.material as THREE.Material).dispose();
-      envSun.geometry.dispose();
-      (envSun.material as THREE.Material).dispose();
+      scene.environmentIntensity = 0.95;
+
+      for (const d of envDisposables) d.dispose();
       pmrem.dispose();
     } catch {
       // Software WebGL fallback: lighting rig still illuminates PBR materials cleanly

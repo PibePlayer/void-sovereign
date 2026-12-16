@@ -446,4 +446,61 @@ describe('simulateBattle — determinism, invariants, pacing, and hard counters'
     expect(log.snapshots.length).toBeGreaterThanOrEqual(2);
     expect(log.summary.defender.survivingShips).toBe(1);
   });
+
+  it('tracks localized hit zones, hull breaches, and non-lethal destroyable subsystems on capital ships', () => {
+    const atkBp = makeBp('v-dread', 'Solaris Dreadnaught', 'vaelori', 'dreadnaught', 'beam_lance', 'none');
+    const defBp = makeBp('i-dread', 'Aegis Dreadnaught', 'ironclad', 'dreadnaught', 'rail_artillery', 'none');
+
+    const log = simulateBattle({
+      id: 'test-subsystems',
+      seed: 424242,
+      planetName: 'Iron Forge',
+      planetColor: '#d97724',
+      nebulaSeed: 77,
+      attacker: {
+        side: 'attacker',
+        playerName: 'Vaelori',
+        factionId: 'vaelori',
+        blueprints: [atkBp],
+        stacks: [{ blueprintId: atkBp.id, count: 2 }],
+      },
+      defender: {
+        side: 'defender',
+        playerName: 'Ironclad',
+        factionId: 'ironclad',
+        blueprints: [defBp],
+        stacks: [{ blueprintId: defBp.id, count: 2 }],
+      },
+    });
+
+    const breaches = log.events.filter((e) => e.type === 'hull_breach');
+    const modDamaged = log.events.filter((e) => e.type === 'module_damaged');
+    const modDestroyed = log.events.filter((e) => e.type === 'module_destroyed');
+
+    expect(breaches.length).toBeGreaterThan(0);
+    expect(modDamaged.length).toBeGreaterThan(0);
+    expect(modDestroyed.length).toBeGreaterThan(0);
+
+    // Every hull_breach and module_destroyed carries normalized localHitOffset + valid hitZone
+    for (const ev of [...breaches, ...modDestroyed]) {
+      expect(ev.hitZone).toBeTruthy();
+      expect(ev.localHitOffset).toHaveLength(3);
+      const len = Math.hypot(ev.localHitOffset![0], ev.localHitOffset![1], ev.localHitOffset![2]);
+      expect(len).toBeGreaterThan(0.9);
+      expect(len).toBeLessThan(1.1);
+    }
+
+    // Confirm at least one ship had a subsystem reach 0% while STILL ALIVE (non-lethal module destruction)
+    let sawAliveShipWithBrokenModule = false;
+    for (const snap of log.snapshots) {
+      for (const f of snap.entities) {
+        if (f.alive && f.subsystems && f.subsystems.some((pct) => pct === 0)) {
+          sawAliveShipWithBrokenModule = true;
+          break;
+        }
+      }
+      if (sawAliveShipWithBrokenModule) break;
+    }
+    expect(sawAliveShipWithBrokenModule).toBe(true);
+  });
 });
