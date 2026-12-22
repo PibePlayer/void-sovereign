@@ -245,22 +245,39 @@ export class SoundEngine {
       const padDuration = 5.4;
       const filterCutoff =
         this.musicIntensity === 'battle'
-          ? 1250
+          ? 1450
           : this.musicIntensity === 'strategy'
             ? 880
             : 680;
       const padLevel =
         this.musicIntensity === 'battle'
-          ? 0.055
+          ? 0.062
           : this.musicIntensity === 'strategy'
             ? 0.05
             : 0.06;
 
-      for (let i = 0; i < chord.length; i++) {
-        this.playPadVoice(ctx, chord[i], now, padDuration, filterCutoff, padLevel / chord.length);
+      if (this.musicIntensity === 'battle') {
+        // Dramatic Mass Effect / BSG-inspired cinematic synth strings
+        for (let i = 0; i < chord.length; i++) {
+          this.playCinematicStrings(
+            ctx,
+            chord[i],
+            now,
+            padDuration,
+            filterCutoff,
+            padLevel / chord.length,
+          );
+        }
+        // High emotional string counter-voice on alternating chords
+        const highVoice = chord[chord.length - 1] * 2;
+        this.playCinematicStrings(ctx, highVoice, now + 0.35, padDuration - 0.35, 2100, 0.018);
+      } else {
+        for (let i = 0; i < chord.length; i++) {
+          this.playPadVoice(ctx, chord[i], now, padDuration, filterCutoff, padLevel / chord.length);
+        }
       }
       // Deep sub drone
-      this.playSubDrone(ctx, bassRoot, now, padDuration, this.musicIntensity === 'battle' ? 0.075 : 0.055);
+      this.playSubDrone(ctx, bassRoot, now, padDuration, this.musicIntensity === 'battle' ? 0.085 : 0.055);
     }
 
     // Subtle arpeggio / pulse depending on intensity
@@ -275,12 +292,21 @@ export class SoundEngine {
         this.playArpPluck(ctx, note, now, 0.45, 0.032, 1400);
       }
     } else {
-      // Battle intensity: rhythmic driving pulse + higher octave arpeggio
+      // Battle intensity: dramatic synth ostinato, pulsing low brass/bass, and taiko-like pulse
       const arpNote = chord[step % chord.length] * (step % 4 === 3 ? 2 : 1);
-      this.playArpPluck(ctx, arpNote, now, 0.28, 0.042, 2200);
+      this.playArpPluck(ctx, arpNote, now, 0.26, 0.038, 2400);
 
-      if (step % 2 === 0) {
-        this.playBattlePulseBass(ctx, bassRoot * (step % 4 === 2 ? 1.5 : 1), now, 0.32, 0.065);
+      // Driving brass/bass ostinato (16th/8th feel inside 600ms step)
+      const ostinatoPattern = [1, 1, 1.5, 1, 1, 1.333, 1.5, 1.125];
+      const mult = ostinatoPattern[step % ostinatoPattern.length];
+      const accent = step % 4 === 0 ? 1.2 : 0.88;
+      this.playBattleBrassOstinato(ctx, bassRoot * mult, now, 0.34, 0.068 * accent);
+      // Secondary off-beat pulse for relentless space-opera momentum
+      this.playBattlePulseBass(ctx, bassRoot, now + 0.3, 0.22, 0.042);
+
+      // Low cinematic war-drum pulse on downbeats and syncopated pickup
+      if (step % 4 === 0 || step % 8 === 6) {
+        this.playBattlePercPulse(ctx, now, step % 4 === 0 ? 0.09 : 0.06);
       }
     }
   }
@@ -319,6 +345,109 @@ export class SoundEngine {
 
     osc.start(startTime);
     osc.stop(startTime + duration + 0.05);
+  }
+
+  private playCinematicStrings(
+    ctx: AudioContext,
+    freq: number,
+    startTime: number,
+    duration: number,
+    cutoff: number,
+    gainLevel: number,
+  ): void {
+    if (!this.musicGain) return;
+    const oscA = ctx.createOscillator();
+    const oscB = ctx.createOscillator();
+    const filter = ctx.createBiquadFilter();
+    const gain = ctx.createGain();
+
+    oscA.type = 'sawtooth';
+    oscB.type = 'sawtooth';
+    oscA.frequency.setValueAtTime(freq, startTime);
+    oscB.frequency.setValueAtTime(freq, startTime);
+    oscA.detune.setValueAtTime(-7, startTime);
+    oscB.detune.setValueAtTime(7, startTime);
+
+    filter.type = 'lowpass';
+    filter.frequency.setValueAtTime(cutoff * 0.55, startTime);
+    filter.frequency.linearRampToValueAtTime(cutoff * 1.15, startTime + duration * 0.42);
+    filter.frequency.linearRampToValueAtTime(cutoff * 0.6, startTime + duration);
+    filter.Q.setValueAtTime(1.8, startTime);
+
+    gain.gain.setValueAtTime(0.0001, startTime);
+    gain.gain.linearRampToValueAtTime(gainLevel, startTime + 0.95);
+    gain.gain.setValueAtTime(gainLevel * 0.92, startTime + duration - 1.35);
+    gain.gain.exponentialRampToValueAtTime(0.0001, startTime + duration);
+
+    oscA.connect(filter);
+    oscB.connect(filter);
+    filter.connect(gain);
+    gain.connect(this.musicGain);
+
+    oscA.start(startTime);
+    oscB.start(startTime);
+    oscA.stop(startTime + duration + 0.05);
+    oscB.stop(startTime + duration + 0.05);
+  }
+
+  private playBattleBrassOstinato(
+    ctx: AudioContext,
+    freq: number,
+    startTime: number,
+    duration: number,
+    gainLevel: number,
+  ): void {
+    if (!this.musicGain) return;
+    const saw = ctx.createOscillator();
+    const subSq = ctx.createOscillator();
+    const filter = ctx.createBiquadFilter();
+    const gain = ctx.createGain();
+
+    saw.type = 'sawtooth';
+    saw.frequency.setValueAtTime(freq, startTime);
+    saw.detune.setValueAtTime(4, startTime);
+
+    subSq.type = 'triangle';
+    subSq.frequency.setValueAtTime(freq * 0.5, startTime);
+
+    filter.type = 'lowpass';
+    filter.frequency.setValueAtTime(860, startTime);
+    filter.frequency.exponentialRampToValueAtTime(145, startTime + duration);
+    filter.Q.setValueAtTime(2.4, startTime);
+
+    gain.gain.setValueAtTime(0.0001, startTime);
+    gain.gain.linearRampToValueAtTime(gainLevel, startTime + 0.018);
+    gain.gain.exponentialRampToValueAtTime(0.0001, startTime + duration);
+
+    saw.connect(filter);
+    subSq.connect(filter);
+    filter.connect(gain);
+    gain.connect(this.musicGain);
+
+    saw.start(startTime);
+    subSq.start(startTime);
+    saw.stop(startTime + duration + 0.03);
+    subSq.stop(startTime + duration + 0.03);
+  }
+
+  private playBattlePercPulse(ctx: AudioContext, startTime: number, gainLevel: number): void {
+    if (!this.musicGain) return;
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(105, startTime);
+    osc.frequency.exponentialRampToValueAtTime(38, startTime + 0.16);
+
+    gain.gain.setValueAtTime(0.0001, startTime);
+    gain.gain.linearRampToValueAtTime(gainLevel, startTime + 0.006);
+    gain.gain.exponentialRampToValueAtTime(0.0001, startTime + 0.2);
+
+    osc.connect(gain);
+    gain.connect(this.musicGain);
+
+    osc.start(startTime);
+    osc.stop(startTime + 0.22);
   }
 
   private playSubDrone(
@@ -395,8 +524,8 @@ export class SoundEngine {
     osc.frequency.setValueAtTime(freq, startTime);
 
     filter.type = 'lowpass';
-    filter.frequency.setValueAtTime(360, startTime);
-    filter.frequency.exponentialRampToValueAtTime(110, startTime + duration);
+    filter.frequency.setValueAtTime(420, startTime);
+    filter.frequency.exponentialRampToValueAtTime(115, startTime + duration);
 
     gain.gain.setValueAtTime(0.0001, startTime);
     gain.gain.linearRampToValueAtTime(gainLevel, startTime + 0.012);
@@ -554,37 +683,49 @@ export class SoundEngine {
     if (!ctx || !this.sfxGain) return;
 
     const now = ctx.currentTime;
+    const jitter = 0.96 + Math.random() * 0.08;
     const osc1 = ctx.createOscillator();
     const osc2 = ctx.createOscillator();
+    const subOsc = ctx.createOscillator();
     const filter = ctx.createBiquadFilter();
     const gain = ctx.createGain();
 
+    // Warm resonant harmonic laser hum: sawtooth + detuned triangle through resonant lowpass
     osc1.type = 'sawtooth';
     osc2.type = 'triangle';
-    osc1.frequency.setValueAtTime(260, now);
-    osc1.frequency.linearRampToValueAtTime(220, now + 0.36);
-    osc2.frequency.setValueAtTime(524, now);
-    osc2.frequency.linearRampToValueAtTime(440, now + 0.36);
+    subOsc.type = 'sine';
 
-    filter.type = 'bandpass';
-    filter.frequency.setValueAtTime(1100, now);
-    filter.Q.setValueAtTime(2.5, now);
+    osc1.frequency.setValueAtTime(228 * jitter, now);
+    osc1.frequency.linearRampToValueAtTime(196 * jitter, now + 0.4);
+    osc2.frequency.setValueAtTime(456 * jitter, now);
+    osc2.frequency.linearRampToValueAtTime(392 * jitter, now + 0.4);
+    osc2.detune.setValueAtTime(8, now);
+    subOsc.frequency.setValueAtTime(114 * jitter, now);
+    subOsc.frequency.linearRampToValueAtTime(98 * jitter, now + 0.4);
+
+    filter.type = 'lowpass';
+    filter.frequency.setValueAtTime(1950, now);
+    filter.frequency.exponentialRampToValueAtTime(880, now + 0.4);
+    filter.Q.setValueAtTime(4.2, now);
 
     gain.gain.setValueAtTime(0.0001, now);
-    gain.gain.linearRampToValueAtTime(0.16, now + 0.025);
-    gain.gain.setValueAtTime(0.14, now + 0.24);
-    gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.38);
+    gain.gain.linearRampToValueAtTime(0.16, now + 0.028);
+    gain.gain.setValueAtTime(0.145, now + 0.28);
+    gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.42);
 
     osc1.connect(filter);
     osc2.connect(filter);
+    subOsc.connect(filter);
     filter.connect(gain);
     gain.connect(this.sfxGain);
 
     this.trackVoice(osc1);
     osc1.start(now);
     osc2.start(now);
-    osc1.stop(now + 0.4);
-    osc2.stop(now + 0.4);
+    subOsc.start(now);
+    osc1.stop(now + 0.44);
+    osc2.stop(now + 0.44);
+    subOsc.stop(now + 0.44);
   }
 
   public playFlak(): void {
@@ -592,25 +733,49 @@ export class SoundEngine {
     if (!ctx || !this.sfxGain || !this.noiseBuffer) return;
 
     const now = ctx.currentTime;
-    const noise = ctx.createBufferSource();
-    noise.buffer = this.noiseBuffer;
+    // Crisp percussive twin-crack airburst pop (BSG-style flak bursts)
+    const crackOffsets = [0, 0.044 + Math.random() * 0.016];
 
-    const filter = ctx.createBiquadFilter();
-    filter.type = 'bandpass';
-    filter.frequency.setValueAtTime(950 + Math.random() * 450, now);
-    filter.Q.setValueAtTime(1.1, now);
+    for (let i = 0; i < crackOffsets.length; i++) {
+      const t = now + crackOffsets[i];
+      const noise = ctx.createBufferSource();
+      noise.buffer = this.noiseBuffer;
 
-    const gain = ctx.createGain();
-    gain.gain.setValueAtTime(0.0001, now);
-    gain.gain.linearRampToValueAtTime(0.22, now + 0.006);
-    gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.16);
+      const filter = ctx.createBiquadFilter();
+      filter.type = 'bandpass';
+      filter.frequency.setValueAtTime((i === 0 ? 1550 : 1950) + Math.random() * 350, t);
+      filter.Q.setValueAtTime(1.85, t);
 
-    noise.connect(filter);
-    filter.connect(gain);
-    gain.connect(this.sfxGain);
+      const gain = ctx.createGain();
+      const peak = i === 0 ? 0.24 : 0.17;
+      gain.gain.setValueAtTime(0.0001, t);
+      gain.gain.linearRampToValueAtTime(peak, t + 0.003);
+      gain.gain.exponentialRampToValueAtTime(0.0001, t + 0.075);
 
-    this.trackVoice(noise);
-    noise.start(now, Math.random() * 0.4, 0.18);
+      noise.connect(filter);
+      filter.connect(gain);
+      gain.connect(this.sfxGain);
+
+      if (i === 1) {
+        this.trackVoice(noise);
+      }
+      noise.start(t, Math.random() * 0.5, 0.09);
+    }
+
+    // Tight airburst pop transient
+    const pop = ctx.createOscillator();
+    const popGain = ctx.createGain();
+    pop.type = 'triangle';
+    pop.frequency.setValueAtTime(240 + Math.random() * 50, now);
+    pop.frequency.exponentialRampToValueAtTime(72, now + 0.055);
+    popGain.gain.setValueAtTime(0.0001, now);
+    popGain.gain.linearRampToValueAtTime(0.14, now + 0.003);
+    popGain.gain.exponentialRampToValueAtTime(0.0001, now + 0.06);
+
+    pop.connect(popGain);
+    popGain.connect(this.sfxGain);
+    pop.start(now);
+    pop.stop(now + 0.065);
   }
 
   public playTorpedo(): void {
@@ -785,56 +950,108 @@ export class SoundEngine {
 
     const now = ctx.currentTime;
 
-    // Stage 1: Deep cinematic sub-bass shockwave
+    // Layer 1: Deep sub-bass drop (85Hz -> 24Hz) + warm octave harmonic for speaker translation
     const sub = ctx.createOscillator();
+    const subHarmonic = ctx.createOscillator();
     const subGain = ctx.createGain();
     sub.type = 'sine';
-    sub.frequency.setValueAtTime(95, now);
-    sub.frequency.exponentialRampToValueAtTime(22, now + 1.25);
+    sub.frequency.setValueAtTime(85, now);
+    sub.frequency.exponentialRampToValueAtTime(24, now + 1.32);
+
+    subHarmonic.type = 'triangle';
+    subHarmonic.frequency.setValueAtTime(170, now);
+    subHarmonic.frequency.exponentialRampToValueAtTime(48, now + 0.72);
 
     subGain.gain.setValueAtTime(0.0001, now);
-    subGain.gain.linearRampToValueAtTime(0.45, now + 0.02);
-    subGain.gain.exponentialRampToValueAtTime(0.0001, now + 1.35);
+    subGain.gain.linearRampToValueAtTime(0.48, now + 0.018);
+    subGain.gain.setValueAtTime(0.36, now + 0.25);
+    subGain.gain.exponentialRampToValueAtTime(0.0001, now + 1.42);
+
+    const harmGain = ctx.createGain();
+    harmGain.gain.setValueAtTime(0.0001, now);
+    harmGain.gain.linearRampToValueAtTime(0.14, now + 0.014);
+    harmGain.gain.exponentialRampToValueAtTime(0.0001, now + 0.76);
 
     sub.connect(subGain);
     subGain.connect(this.sfxGain);
+    subHarmonic.connect(harmGain);
+    harmGain.connect(this.sfxGain);
 
-    // Stage 2: Roaring filtered debris rumble
-    const noise = ctx.createBufferSource();
-    noise.buffer = this.noiseBuffer;
+    // Layer 2: Crunchy bandpass mid-blast (hull rupture & reactor shockwave)
+    const midBlast = ctx.createBufferSource();
+    midBlast.buffer = this.noiseBuffer;
 
-    const filter = ctx.createBiquadFilter();
-    filter.type = 'lowpass';
-    filter.frequency.setValueAtTime(1400, now);
-    filter.frequency.exponentialRampToValueAtTime(110, now + 1.45);
+    const midFilter = ctx.createBiquadFilter();
+    midFilter.type = 'bandpass';
+    midFilter.frequency.setValueAtTime(760, now);
+    midFilter.frequency.exponentialRampToValueAtTime(135, now + 1.2);
+    midFilter.Q.setValueAtTime(1.65, now);
 
-    const noiseGain = ctx.createGain();
-    noiseGain.gain.setValueAtTime(0.0001, now);
-    noiseGain.gain.linearRampToValueAtTime(0.42, now + 0.03);
-    noiseGain.gain.setValueAtTime(0.32, now + 0.3);
-    noiseGain.gain.exponentialRampToValueAtTime(0.0001, now + 1.5);
+    const midGain = ctx.createGain();
+    midGain.gain.setValueAtTime(0.0001, now);
+    midGain.gain.linearRampToValueAtTime(0.46, now + 0.012);
+    midGain.gain.setValueAtTime(0.34, now + 0.22);
+    midGain.gain.exponentialRampToValueAtTime(0.0001, now + 1.32);
 
-    noise.connect(filter);
-    filter.connect(noiseGain);
-    noiseGain.connect(this.sfxGain);
+    midBlast.connect(midFilter);
+    midFilter.connect(midGain);
+    midGain.connect(this.sfxGain);
 
-    // Stage 3: Metallic reactor core detonation shimmer
-    const core = ctx.createOscillator();
+    // Layer 3: Shimmering metallic debris tail (high-mid filtered shimmer + resonant metallic core)
+    const debris = ctx.createBufferSource();
+    debris.buffer = this.noiseBuffer;
+
+    const debrisFilter = ctx.createBiquadFilter();
+    debrisFilter.type = 'bandpass';
+    debrisFilter.frequency.setValueAtTime(2400, now + 0.08);
+    debrisFilter.frequency.exponentialRampToValueAtTime(920, now + 1.48);
+    debrisFilter.Q.setValueAtTime(2.8, now + 0.08);
+
+    const debrisGain = ctx.createGain();
+    debrisGain.gain.setValueAtTime(0.0001, now + 0.06);
+    debrisGain.gain.linearRampToValueAtTime(0.22, now + 0.14);
+    debrisGain.gain.exponentialRampToValueAtTime(0.0001, now + 1.5);
+
+    debris.connect(debrisFilter);
+    debrisFilter.connect(debrisGain);
+    debrisGain.connect(this.sfxGain);
+
+    const coreA = ctx.createOscillator();
+    const coreB = ctx.createOscillator();
     const coreGain = ctx.createGain();
-    core.type = 'triangle';
-    core.frequency.setValueAtTime(340, now + 0.06);
-    core.frequency.exponentialRampToValueAtTime(65, now + 0.65);
-    coreGain.gain.setValueAtTime(0.18, now + 0.06);
-    coreGain.gain.exponentialRampToValueAtTime(0.0001, now + 0.68);
-    core.connect(coreGain);
+    coreA.type = 'triangle';
+    coreB.type = 'sawtooth';
+    coreA.frequency.setValueAtTime(510, now + 0.05);
+    coreA.frequency.exponentialRampToValueAtTime(140, now + 0.85);
+    coreB.frequency.setValueAtTime(765, now + 0.05);
+    coreB.frequency.exponentialRampToValueAtTime(210, now + 0.85);
+    coreB.detune.setValueAtTime(14, now + 0.05);
+
+    const coreFilter = ctx.createBiquadFilter();
+    coreFilter.type = 'bandpass';
+    coreFilter.frequency.setValueAtTime(1100, now + 0.05);
+    coreFilter.Q.setValueAtTime(3.2, now + 0.05);
+
+    coreGain.gain.setValueAtTime(0.0001, now + 0.05);
+    coreGain.gain.linearRampToValueAtTime(0.18, now + 0.08);
+    coreGain.gain.exponentialRampToValueAtTime(0.0001, now + 0.92);
+
+    coreA.connect(coreFilter);
+    coreB.connect(coreFilter);
+    coreFilter.connect(coreGain);
     coreGain.connect(this.sfxGain);
 
-    this.trackVoice(noise);
+    this.trackVoice(debris);
     sub.start(now);
-    sub.stop(now + 1.4);
-    noise.start(now, 0, 1.5);
-    core.start(now + 0.06);
-    core.stop(now + 0.7);
+    sub.stop(now + 1.45);
+    subHarmonic.start(now);
+    subHarmonic.stop(now + 0.8);
+    midBlast.start(now, 0, 1.35);
+    debris.start(now + 0.06, 0.12, 1.46);
+    coreA.start(now + 0.05);
+    coreB.start(now + 0.05);
+    coreA.stop(now + 0.95);
+    coreB.stop(now + 0.95);
   }
 
   public playWarpIn(): void {
@@ -842,24 +1059,65 @@ export class SoundEngine {
     if (!ctx || !this.sfxGain) return;
 
     const now = ctx.currentTime;
+
+    // Layer 1: Hyperspace arrival bandpass whoosh sweep
+    if (this.noiseBuffer) {
+      const whoosh = ctx.createBufferSource();
+      whoosh.buffer = this.noiseBuffer;
+
+      const bp = ctx.createBiquadFilter();
+      bp.type = 'bandpass';
+      bp.frequency.setValueAtTime(240, now);
+      bp.frequency.exponentialRampToValueAtTime(2600, now + 0.19);
+      bp.frequency.exponentialRampToValueAtTime(280, now + 0.44);
+      bp.Q.setValueAtTime(2.6, now);
+
+      const whooshGain = ctx.createGain();
+      whooshGain.gain.setValueAtTime(0.0001, now);
+      whooshGain.gain.linearRampToValueAtTime(0.28, now + 0.16);
+      whooshGain.gain.exponentialRampToValueAtTime(0.0001, now + 0.46);
+
+      whoosh.connect(bp);
+      bp.connect(whooshGain);
+      whooshGain.connect(this.sfxGain);
+
+      whoosh.start(now, Math.random() * 0.25, 0.48);
+    }
+
+    // Layer 2: Harmonic FTL spatial fold shimmer
     const osc = ctx.createOscillator();
-    const gain = ctx.createGain();
+    const oscGain = ctx.createGain();
+    osc.type = 'triangle';
+    osc.frequency.setValueAtTime(165, now);
+    osc.frequency.exponentialRampToValueAtTime(720, now + 0.19);
+    osc.frequency.exponentialRampToValueAtTime(130, now + 0.44);
 
-    osc.type = 'sine';
-    osc.frequency.setValueAtTime(140, now);
-    osc.frequency.exponentialRampToValueAtTime(680, now + 0.24);
-    osc.frequency.exponentialRampToValueAtTime(190, now + 0.45);
+    oscGain.gain.setValueAtTime(0.0001, now);
+    oscGain.gain.linearRampToValueAtTime(0.16, now + 0.14);
+    oscGain.gain.exponentialRampToValueAtTime(0.0001, now + 0.46);
 
-    gain.gain.setValueAtTime(0.0001, now);
-    gain.gain.linearRampToValueAtTime(0.22, now + 0.14);
-    gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.48);
+    osc.connect(oscGain);
+    oscGain.connect(this.sfxGain);
 
-    osc.connect(gain);
-    gain.connect(this.sfxGain);
+    // Layer 3: Tight low realspace snap-in thump
+    const thump = ctx.createOscillator();
+    const thumpGain = ctx.createGain();
+    thump.type = 'sine';
+    thump.frequency.setValueAtTime(118, now + 0.17);
+    thump.frequency.exponentialRampToValueAtTime(34, now + 0.42);
+
+    thumpGain.gain.setValueAtTime(0.0001, now + 0.17);
+    thumpGain.gain.linearRampToValueAtTime(0.32, now + 0.185);
+    thumpGain.gain.exponentialRampToValueAtTime(0.0001, now + 0.45);
+
+    thump.connect(thumpGain);
+    thumpGain.connect(this.sfxGain);
 
     this.trackVoice(osc);
     osc.start(now);
-    osc.stop(now + 0.5);
+    osc.stop(now + 0.48);
+    thump.start(now + 0.17);
+    thump.stop(now + 0.47);
   }
 
   public playHackPulse(): void {

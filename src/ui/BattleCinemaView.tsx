@@ -6,6 +6,7 @@ import {
   Crosshair,
   Download,
   Eye,
+  EyeOff,
   Film,
   Pause,
   Play,
@@ -25,10 +26,12 @@ import { FACTIONS, HULLS, SPECIALS, WEAPONS } from '../core/data/catalog';
 import {
   AppSettings,
   BattleEntityMeta,
+  BattleEventType,
   BattleLog,
   BattleSnapshot,
   CameraScript,
   CameraShot,
+  HullId,
   ProjectedShipMarker,
   TimelineBeat,
 } from '../core/types';
@@ -81,7 +84,40 @@ interface LiveFleetStrength {
   defenderDrones: number;
 }
 
+type ScanCategoryFilter = 'all' | 'capitals' | 'fighters';
+
+interface TacticalTickerItem {
+  id: string;
+  time: number;
+  type: BattleEventType;
+  severity: 'critical' | 'tactical' | 'info';
+  tag: string;
+  text: string;
+  focusEntityId: string | null;
+}
+
 const PLAYBACK_SPEEDS = [0.25, 0.5, 1, 2] as const;
+
+const CAPITAL_HULLS = new Set<HullId>([
+  'dreadnaught',
+  'battleship',
+  'factory',
+  'cruiser',
+  'artillery',
+]);
+
+const HULL_LABEL_PRIORITY: Record<HullId, number> = {
+  dreadnaught: 6,
+  battleship: 5,
+  factory: 4,
+  cruiser: 3,
+  artillery: 2,
+  gunship: 1,
+  striker: 0,
+};
+
+const LABEL_DECLUTTER_WIDTH = 130;
+const LABEL_DECLUTTER_HEIGHT = 22;
 
 function formatTime(sec: number): string {
   const safe = Math.max(0, Math.floor(sec));
@@ -101,6 +137,37 @@ function formatActRoman(act: 1 | 2 | 3): string {
   if (act === 1) return 'ACTO I';
   if (act === 2) return 'ACTO II';
   return 'ACTO III';
+}
+
+function formatShotTypeBadge(shotType: string): string {
+  switch (shotType) {
+    case 'establishing':
+      return 'PLANO GENERAL';
+    case 'tracking':
+      return 'SEGUIMIENTO';
+    case 'hero_dreadnaught':
+      return 'TITÁN EN FOCO';
+    case 'dogfight_chase':
+      return 'PERSECUCIÓN';
+    case 'slowmo_kill':
+      return 'IMPACTO CRÍTICO';
+    case 'aftermath_orbit':
+      return 'ÓRBITA FINAL';
+    case 'warp_arrival':
+      return 'SALTO FTL';
+    case 'bow_flyby':
+      return 'PASADA DE PROA';
+    case 'over_shoulder':
+      return 'SOBRE EL PUENTE';
+    case 'whip_pan':
+      return 'BARRIDO TÁCTICO';
+    case 'swarm_dive':
+      return 'PICADO ENJAMBRE';
+    case 'capital_broadside':
+      return 'ANDANADA CAPITAL';
+    default:
+      return shotType.replace(/_/g, ' ').toUpperCase();
+  }
 }
 
 function formatQualityLabel(q: AppSettings['graphicsQuality']): string {
@@ -304,7 +371,11 @@ export const BattleCinemaView: React.FC<BattleCinemaViewProps> = ({
   );
   const [scannerActive, setScannerActive] = useState<boolean>(false);
   const [selectedEntityId, setSelectedEntityId] = useState<string | null>(null);
+  const [hoveredEntityId, setHoveredEntityId] = useState<string | null>(null);
   const [followEntityId, setFollowEntityId] = useState<string | null>(null);
+  const [scanCategory, setScanCategory] = useState<ScanCategoryFilter>('all');
+  const [showDrones, setShowDrones] = useState<boolean>(true);
+  const [pureCinemaMode, setPureCinemaMode] = useState<boolean>(false);
   const [markers, setMarkers] = useState<ProjectedShipMarker[]>([]);
   const [hoveredBeat, setHoveredBeat] = useState<TimelineBeat | null>(null);
   const [showSummary, setShowSummary] = useState<boolean>(false);
@@ -316,6 +387,8 @@ export const BattleCinemaView: React.FC<BattleCinemaViewProps> = ({
   scannerActiveRef.current = scannerActive;
   const selectedEntityIdRef = useRef(selectedEntityId);
   selectedEntityIdRef.current = selectedEntityId;
+  const pureCinemaModeRef = useRef(pureCinemaMode);
+  pureCinemaModeRef.current = pureCinemaMode;
   const settingsRef = useRef(settings);
   settingsRef.current = settings;
   const onReplayEndedRef = useRef(onReplayEnded);
@@ -370,6 +443,7 @@ export const BattleCinemaView: React.FC<BattleCinemaViewProps> = ({
     lastShotIdRef.current = null;
     setShowSummary(false);
     setSelectedEntityId(null);
+    setHoveredEntityId(null);
     setFollowEntityId(null);
     setMarkers([]);
     setTimeSec(0);
@@ -455,6 +529,11 @@ export const BattleCinemaView: React.FC<BattleCinemaViewProps> = ({
     });
   }, []);
 
+  const togglePureCinemaMode = useCallback(() => {
+    soundEngine.playUiClick();
+    setPureCinemaMode((prev) => !prev);
+  }, []);
+
   const selectEntity = useCallback((entityId: string | null, activateScanner = true) => {
     soundEngine.unlock();
     setSelectedEntityId(entityId);
@@ -529,7 +608,7 @@ export const BattleCinemaView: React.FC<BattleCinemaViewProps> = ({
     });
   }, []);
 
-  // Keyboard shortcuts: Space (play/pause + auto-scan), S (toggle scanner), Esc (dismiss)
+  // Keyboard shortcuts: Space (play/pause + auto-scan), S (toggle scanner), H (Pure Cinema Mode), Esc (dismiss)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement | null)?.tagName;
@@ -541,6 +620,9 @@ export const BattleCinemaView: React.FC<BattleCinemaViewProps> = ({
       } else if (e.key === 's' || e.key === 'S') {
         e.preventDefault();
         toggleScanner();
+      } else if (e.key === 'h' || e.key === 'H') {
+        e.preventDefault();
+        togglePureCinemaMode();
       } else if (e.key === 'Escape') {
         if (showSummary) {
           setShowSummary(false);
@@ -548,13 +630,15 @@ export const BattleCinemaView: React.FC<BattleCinemaViewProps> = ({
           selectEntity(null, false);
         } else if (scannerActiveRef.current) {
           toggleScanner();
+        } else if (pureCinemaModeRef.current) {
+          setPureCinemaMode(false);
         }
       }
     };
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [selectEntity, showSummary, togglePlayPause, toggleScanner]);
+  }, [selectEntity, showSummary, togglePlayPause, togglePureCinemaMode, toggleScanner]);
 
   // Canvas ship click picking (distinguish click from Free Cam drag)
   const handleCanvasPointerDown = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
@@ -680,7 +764,89 @@ export const BattleCinemaView: React.FC<BattleCinemaViewProps> = ({
     return getLiveEntityTelemetry(battleLog, targetEntry.index, timeSec);
   }, [battleLog, targetEntry, timeSec]);
 
-  // Target-lock SVG lines (selected ship + up to 24 firing non-drone ships)
+  const visibleMarkers = useMemo(() => {
+    if (!scannerActive) {
+      if (selectedEntityId) {
+        return markers.filter((m) => m.visible && m.entityId === selectedEntityId);
+      }
+      return [];
+    }
+
+    return markers.filter((m) => {
+      if (!m.visible) return false;
+      if (m.entityId === selectedEntityId || m.entityId === hoveredEntityId) return true;
+      if (m.isDrone) {
+        return showDrones && scanCategory !== 'capitals';
+      }
+      if (scanCategory === 'capitals') {
+        return CAPITAL_HULLS.has(m.hullId);
+      }
+      if (scanCategory === 'fighters') {
+        return !CAPITAL_HULLS.has(m.hullId);
+      }
+      return true;
+    });
+  }, [markers, scannerActive, selectedEntityId, hoveredEntityId, scanCategory, showDrones]);
+
+  // Smart tiered nameplate visibility + fast 2D screen-space overlap rejection (130x22px)
+  const labelVisibleIds = useMemo(() => {
+    const visibleSet = new Set<string>();
+    if (visibleMarkers.length === 0) return visibleSet;
+
+    const placedBoxes: Array<{ x: number; y: number }> = [];
+    const getLabelCenter = (m: ProjectedShipMarker) => ({
+      x: m.screenX,
+      y: m.screenY - Math.round(m.boxSize) * 0.5 - 14,
+    });
+
+    // Tier 1: Selected & Hovered ship ALWAYS get their full nameplate on top
+    for (const m of visibleMarkers) {
+      if (m.entityId === selectedEntityId || m.entityId === hoveredEntityId) {
+        visibleSet.add(m.entityId);
+        placedBoxes.push(getLabelCenter(m));
+      }
+    }
+
+    // Tier 2: Capital / Heavy / Carrier hulls sorted by tactical priority & screen prominence
+    const capitalCandidates = visibleMarkers
+      .filter(
+        (m) =>
+          !m.isDrone &&
+          CAPITAL_HULLS.has(m.hullId) &&
+          m.entityId !== selectedEntityId &&
+          m.entityId !== hoveredEntityId,
+      )
+      .sort((a, b) => {
+        if (a.alive !== b.alive) return a.alive ? -1 : 1;
+        const prioDiff = HULL_LABEL_PRIORITY[b.hullId] - HULL_LABEL_PRIORITY[a.hullId];
+        if (prioDiff !== 0) return prioDiff;
+        return b.boxSize - a.boxSize;
+      });
+
+    for (const m of capitalCandidates) {
+      const pos = getLabelCenter(m);
+      let overlaps = false;
+      for (let i = 0; i < placedBoxes.length; i++) {
+        const b = placedBoxes[i];
+        if (
+          Math.abs(pos.x - b.x) < LABEL_DECLUTTER_WIDTH &&
+          Math.abs(pos.y - b.y) < LABEL_DECLUTTER_HEIGHT
+        ) {
+          overlaps = true;
+          break;
+        }
+      }
+      if (!overlaps) {
+        visibleSet.add(m.entityId);
+        placedBoxes.push(pos);
+      }
+    }
+
+    // Tier 3: Strikers, Gunships, and Drones stay clean compact brackets/pips until hovered or clicked
+    return visibleSet;
+  }, [visibleMarkers, selectedEntityId, hoveredEntityId]);
+
+  // Target-lock SVG lines (selected ship + up to 24 firing non-drone filtered ships)
   const targetLockLines = useMemo(() => {
     if (!scannerActive && !selectedEntityId) return [];
     const lines: Array<{
@@ -693,7 +859,7 @@ export const BattleCinemaView: React.FC<BattleCinemaViewProps> = ({
       isSelected: boolean;
     }> = [];
 
-    for (const m of markers) {
+    for (const m of visibleMarkers) {
       if (!m.visible || !m.alive) continue;
       if (m.targetScreenX === undefined || m.targetScreenY === undefined) continue;
       const isSelected = m.entityId === selectedEntityId;
@@ -709,17 +875,186 @@ export const BattleCinemaView: React.FC<BattleCinemaViewProps> = ({
       });
     }
     return lines;
-  }, [markers, scannerActive, selectedEntityId]);
+  }, [visibleMarkers, scannerActive, selectedEntityId]);
 
-  const visibleMarkers = useMemo(() => {
-    if (scannerActive) {
-      return markers.filter((m) => m.visible);
+  const winnerBannerText =
+    battleLog.winner === 'attacker'
+      ? `Victoria de ${battleLog.setup.attacker.playerName}`
+      : battleLog.winner === 'defender'
+        ? `Victoria de ${battleLog.setup.defender.playerName}`
+        : 'Empate Mutuo en Órbita';
+
+  // Precomputed major tactical combat events for the live bottom-left ticker
+  const tacticalFeed = useMemo<TacticalTickerItem[]>(() => {
+    const items: TacticalTickerItem[] = [];
+    const lastTypeTime = new Map<BattleEventType, number>();
+
+    const pushItem = (item: TacticalTickerItem) => {
+      const prev = items[items.length - 1];
+      if (prev && prev.tag === item.tag && prev.text === item.text) {
+        return;
+      }
+      items.push(item);
+    };
+
+    for (const ev of battleLog.events) {
+      if (
+        ev.type !== 'capital_destroyed' &&
+        ev.type !== 'cloak_reveal' &&
+        ev.type !== 'hack_pulse' &&
+        ev.type !== 'drone_launch' &&
+        ev.type !== 'first_contact' &&
+        ev.type !== 'warp_in' &&
+        ev.type !== 'battle_end'
+      ) {
+        continue;
+      }
+
+      if (ev.type === 'warp_in') {
+        const prevWarp = lastTypeTime.get('warp_in');
+        if (prevWarp !== undefined && ev.time - prevWarp < 5.0) {
+          continue;
+        }
+      } else if (ev.type !== 'capital_destroyed') {
+        const prev = lastTypeTime.get(ev.type);
+        if (prev !== undefined && ev.time - prev < 0.75) {
+          continue;
+        }
+      }
+      lastTypeTime.set(ev.type, ev.time);
+
+      const actorMeta = ev.actorId ? entityLookup.get(ev.actorId)?.meta : undefined;
+      const targetMeta = ev.targetId ? entityLookup.get(ev.targetId)?.meta : undefined;
+      const actorName = actorMeta?.blueprintName;
+      const targetName = targetMeta?.blueprintName;
+
+      switch (ev.type) {
+        case 'capital_destroyed': {
+          const targetHullClass = targetMeta ? HULLS[targetMeta.hullId].hullClass : 'capital';
+          const isTrueCapital =
+            !targetMeta ||
+            (!targetMeta.isDrone &&
+              (targetHullClass === 'capital' || targetHullClass === 'carrier'));
+          pushItem({
+            id: ev.id,
+            time: ev.time,
+            type: ev.type,
+            severity: isTrueCapital ? 'critical' : 'tactical',
+            tag: isTrueCapital ? 'BAJA CAPITAL' : 'BAJA',
+            text: targetName
+              ? `${targetName} destruido${actorName ? ` por ${actorName}` : ''}`
+              : ev.label ?? (isTrueCapital ? 'Buque capital destruido' : 'Nave destruida'),
+            focusEntityId: ev.targetId ?? ev.actorId ?? null,
+          });
+          break;
+        }
+        case 'cloak_reveal':
+          pushItem({
+            id: ev.id,
+            time: ev.time,
+            type: ev.type,
+            severity: 'tactical',
+            tag: 'EMBOSCADA',
+            text: actorName
+              ? `${actorName} rompe camuflaje${targetName ? ` → ${targetName}` : ''}`
+              : 'Escuadrón camuflado revelado',
+            focusEntityId: ev.actorId ?? ev.targetId ?? null,
+          });
+          break;
+        case 'hack_pulse':
+          pushItem({
+            id: ev.id,
+            time: ev.time,
+            type: ev.type,
+            severity: 'tactical',
+            tag: 'PULSO EMP',
+            text: targetName
+              ? `Hackeo EMP sobre ${targetName}${actorName ? ` (${actorName})` : ''}`
+              : actorName
+                ? `${actorName} emite pulso EMP`
+                : 'Pulso de guerra electrónica',
+            focusEntityId: ev.targetId ?? ev.actorId ?? null,
+          });
+          break;
+        case 'drone_launch':
+          pushItem({
+            id: ev.id,
+            time: ev.time,
+            type: ev.type,
+            severity: 'info',
+            tag: 'ENJAMBRE',
+            text: actorName
+              ? `${actorName} libera drones autónomos`
+              : 'Despliegue de enjambre de drones',
+            focusEntityId: ev.actorId ?? null,
+          });
+          break;
+        case 'first_contact':
+          pushItem({
+            id: ev.id,
+            time: ev.time,
+            type: ev.type,
+            severity: 'tactical',
+            tag: 'CONTACTO',
+            text: actorName
+              ? `Primer contacto: ${actorName} abre fuego`
+              : 'Primer contacto en órbita',
+            focusEntityId: ev.actorId ?? ev.targetId ?? null,
+          });
+          break;
+        case 'warp_in':
+          pushItem({
+            id: ev.id,
+            time: ev.time,
+            type: ev.type,
+            severity: 'info',
+            tag: 'SALTO FTL',
+            text: `Flotas arriban sobre ${battleLog.setup.planetName}`,
+            focusEntityId: ev.actorId ?? null,
+          });
+          break;
+        case 'battle_end':
+          pushItem({
+            id: ev.id,
+            time: ev.time,
+            type: ev.type,
+            severity: 'critical',
+            tag: 'FIN',
+            text: winnerBannerText,
+            focusEntityId: null,
+          });
+          break;
+      }
     }
-    if (selectedEntityId) {
-      return markers.filter((m) => m.visible && m.entityId === selectedEntityId);
+
+    return items;
+  }, [battleLog.events, battleLog.setup.planetName, entityLookup, winnerBannerText]);
+
+  const recentTickerEvents = useMemo(() => {
+    const active: TacticalTickerItem[] = [];
+    for (let i = 0; i < tacticalFeed.length; i++) {
+      if (tacticalFeed[i].time <= timeSec + 0.05) {
+        active.push(tacticalFeed[i]);
+      } else {
+        break;
+      }
     }
-    return [];
-  }, [markers, scannerActive, selectedEntityId]);
+    return active.slice(-3);
+  }, [tacticalFeed, timeSec]);
+
+  const handleTickerClick = useCallback(
+    (item: TacticalTickerItem) => {
+      soundEngine.playUiClick();
+      if (item.focusEntityId && entityLookup.has(item.focusEntityId)) {
+        selectEntity(item.focusEntityId, true);
+        setFollowEntityId(item.focusEntityId);
+        viewportRef.current?.focusEntity(item.focusEntityId);
+      } else {
+        handleSeek(item.time);
+      }
+    },
+    [entityLookup, handleSeek, selectEntity],
+  );
 
   const attackerBarPct =
     liveStrength.attackerInitialValue > 0
@@ -733,17 +1068,13 @@ export const BattleCinemaView: React.FC<BattleCinemaViewProps> = ({
   const progressPct =
     battleLog.duration > 0 ? Math.max(0, Math.min(100, (timeSec / battleLog.duration) * 100)) : 0;
 
-  const winnerBannerText =
-    battleLog.winner === 'attacker'
-      ? `Victoria de ${battleLog.setup.attacker.playerName}`
-      : battleLog.winner === 'defender'
-        ? `Victoria de ${battleLog.setup.defender.playerName}`
-        : 'Empate Mutuo en Órbita';
-
   const revealedEnemyBlueprints = battleLog.setup.defender.blueprints;
 
   return (
-    <div className="cinema-root" data-testid="battle-cinema-view">
+    <div
+      className={`cinema-root ${pureCinemaMode ? 'is-pure-cinema' : ''}`}
+      data-testid="battle-cinema-view"
+    >
       {/* Full-viewport Three.js Canvas */}
       <div
         ref={canvasHostRef}
@@ -763,10 +1094,60 @@ export const BattleCinemaView: React.FC<BattleCinemaViewProps> = ({
       {/* 60 FPS Interactive Battle Scan Overlay */}
       {(scannerActive || selectedEntityId !== null) && (
         <div className="cinema-scan-overlay" data-testid="battle-scan-overlay">
-          {scannerActive && (
-            <div className="cinema-scan-banner">
-              <span className="cinema-scan-dot" />
-              <span>ESCÁNER TÁCTICO ACTIVO — HAZ CLIC EN CUALQUIER NAVE PARA INSPECCIONAR</span>
+          {scannerActive && !pureCinemaMode && (
+            <div className="cinema-scan-header-stack">
+              <div className="cinema-scan-banner">
+                <span className="cinema-scan-dot" />
+                <span>ESCÁNER TÁCTICO — CLIC EN NAVE PARA INSPECCIONAR</span>
+              </div>
+
+              <div className="cinema-scan-filters" role="group" aria-label="Filtros del Escáner Táctico">
+                <button
+                  type="button"
+                  className={`cinema-filter-pill ${scanCategory === 'all' ? 'is-active' : ''}`}
+                  onClick={() => {
+                    soundEngine.playUiClick();
+                    setScanCategory('all');
+                  }}
+                >
+                  Todas
+                </button>
+                <button
+                  type="button"
+                  className={`cinema-filter-pill ${scanCategory === 'capitals' ? 'is-active' : ''}`}
+                  onClick={() => {
+                    soundEngine.playUiClick();
+                    setScanCategory('capitals');
+                  }}
+                >
+                  Capitales
+                </button>
+                <button
+                  type="button"
+                  className={`cinema-filter-pill ${scanCategory === 'fighters' ? 'is-active' : ''}`}
+                  onClick={() => {
+                    soundEngine.playUiClick();
+                    setScanCategory('fighters');
+                  }}
+                >
+                  Cazas
+                </button>
+
+                <span className="cinema-filter-divider" />
+
+                <button
+                  type="button"
+                  className={`cinema-filter-pill is-toggle ${showDrones ? 'is-active' : ''}`}
+                  onClick={() => {
+                    soundEngine.playUiClick();
+                    setShowDrones((prev) => !prev);
+                  }}
+                  aria-pressed={showDrones}
+                >
+                  <span className="cinema-filter-dot" />
+                  <span>Drones</span>
+                </button>
+              </div>
             </div>
           )}
 
@@ -785,8 +1166,12 @@ export const BattleCinemaView: React.FC<BattleCinemaViewProps> = ({
 
           {visibleMarkers.map((m) => {
             const isSelected = m.entityId === selectedEntityId;
-            const size = Math.round(m.boxSize);
-            const showLabel = !m.isDrone || isSelected;
+            const isHovered = m.entityId === hoveredEntityId;
+            const isCompactPip = (m.isDrone || m.hullId === 'striker') && !isSelected && !isHovered;
+            const size = isCompactPip
+              ? Math.max(16, Math.min(22, Math.round(m.boxSize)))
+              : Math.round(m.boxSize);
+            const showFullLabel = labelVisibleIds.has(m.entityId);
             const hpClass = m.hpPct > 0.55 ? 'hp-high' : m.hpPct > 0.25 ? 'hp-mid' : 'hp-low';
 
             return (
@@ -796,27 +1181,40 @@ export const BattleCinemaView: React.FC<BattleCinemaViewProps> = ({
                 data-testid="scan-marker"
                 data-entity-id={m.entityId}
                 className={`cinema-marker side-${m.side} ${isSelected ? 'is-selected' : ''} ${
-                  !m.alive ? 'is-dead' : ''
-                } ${m.isDrone ? 'is-drone' : ''}`}
+                  isHovered ? 'is-hovered' : ''
+                } ${!m.alive ? 'is-dead' : ''} ${m.isDrone ? 'is-drone' : ''} ${
+                  isCompactPip ? 'is-compact-pip' : ''
+                }`}
                 style={{
                   width: `${size}px`,
                   height: `${size}px`,
                   transform: `translate3d(${m.screenX.toFixed(1)}px, ${m.screenY.toFixed(1)}px, 0) translate(-50%, -50%)`,
                 }}
+                onMouseEnter={() => setHoveredEntityId(m.entityId)}
+                onMouseLeave={() =>
+                  setHoveredEntityId((curr) => (curr === m.entityId ? null : curr))
+                }
                 onClick={(ev) => {
                   ev.stopPropagation();
                   selectEntity(m.entityId, true);
                 }}
                 aria-label={`Inspeccionar ${m.blueprintName}`}
               >
-                <div className="cinema-marker-box">
-                  <span className="cinema-marker-corner tl" />
-                  <span className="cinema-marker-corner tr" />
-                  <span className="cinema-marker-corner bl" />
-                  <span className="cinema-marker-corner br" />
-                </div>
+                {isCompactPip ? (
+                  <div className={`cinema-marker-pip ${m.cloaked ? 'is-cloaked' : ''}`}>
+                    <span className="cinema-pip-diamond" />
+                    {m.alive && <span className={`cinema-micro-hp-dot ${hpClass}`} />}
+                  </div>
+                ) : (
+                  <div className="cinema-marker-box">
+                    <span className="cinema-marker-corner tl" />
+                    <span className="cinema-marker-corner tr" />
+                    <span className="cinema-marker-corner bl" />
+                    <span className="cinema-marker-corner br" />
+                  </div>
+                )}
 
-                {showLabel && (
+                {showFullLabel && (
                   <div className="cinema-marker-label">
                     <span>{m.blueprintName}</span>
                     {m.cloaked && <span className="cinema-marker-tag cloaked">[CLOAKED]</span>}
@@ -825,14 +1223,7 @@ export const BattleCinemaView: React.FC<BattleCinemaViewProps> = ({
                   </div>
                 )}
 
-                {!showLabel && (m.cloaked || m.hacked) && (
-                  <div className="cinema-marker-label">
-                    {m.cloaked && <span className="cinema-marker-tag cloaked">[CLOAKED]</span>}
-                    {m.hacked && <span className="cinema-marker-tag hacked">[EMP HACKED]</span>}
-                  </div>
-                )}
-
-                {m.alive && (
+                {m.alive && !isCompactPip && (
                   <div className="cinema-marker-bars">
                     <div className="cinema-mini-bar">
                       <div
@@ -856,115 +1247,150 @@ export const BattleCinemaView: React.FC<BattleCinemaViewProps> = ({
         </div>
       )}
 
+      {/* Pure Cinema Mode subtle corner restore pill */}
+      {pureCinemaMode && (
+        <button
+          type="button"
+          className="cinema-restore-hud-btn"
+          onClick={togglePureCinemaMode}
+          title="Restaurar interfaz táctica (Tecla H)"
+        >
+          <Eye size={13} />
+          <span>Mostrar HUD (H)</span>
+        </button>
+      )}
+
       {/* Top CIC Telemetry Bar */}
-      <header className="cinema-top-hud">
-        {/* Left: Attacker vs Defender Live Fleet Strength */}
-        <div className="cinema-fleet-panel">
-          <div className="cinema-fleet-row">
-            <div className="cinema-fleet-side">
-              <span className="cinema-side-dot attacker" />
-              <span className="cinema-fleet-name">{battleLog.setup.attacker.playerName}</span>
+      {!pureCinemaMode && (
+        <header className="cinema-top-hud">
+          {/* Left: Attacker vs Defender Live Fleet Strength */}
+          <div className="cinema-fleet-panel">
+            <div className="cinema-fleet-row">
+              <div className="cinema-fleet-side">
+                <span className="cinema-side-dot attacker" />
+                <span className="cinema-fleet-name">{battleLog.setup.attacker.playerName}</span>
+              </div>
+              <div className="cinema-fleet-metrics">
+                <span>
+                  <strong>{liveStrength.attackerShips}</strong>/{liveStrength.attackerInitialShips} naves
+                </span>
+                {liveStrength.attackerDrones > 0 && <span>+{liveStrength.attackerDrones} dr</span>}
+                <span>
+                  <strong>{liveStrength.attackerValue}</strong> cr
+                </span>
+              </div>
             </div>
-            <div className="cinema-fleet-metrics">
-              <span>
-                <strong>{liveStrength.attackerShips}</strong>/{liveStrength.attackerInitialShips} naves
+
+            <div className="cinema-strength-bars">
+              <div className="cinema-bar-track" title="Fuerza viva del Atacante">
+                <div
+                  className="cinema-bar-fill attacker"
+                  style={{ width: `${attackerBarPct.toFixed(1)}%` }}
+                />
+              </div>
+              <div className="cinema-bar-track is-rtl" title="Fuerza viva del Defensor">
+                <div
+                  className="cinema-bar-fill defender"
+                  style={{ width: `${defenderBarPct.toFixed(1)}%` }}
+                />
+              </div>
+            </div>
+
+            <div className="cinema-fleet-row">
+              <div className="cinema-fleet-side">
+                <span className="cinema-side-dot defender" />
+                <span className="cinema-fleet-name">{battleLog.setup.defender.playerName}</span>
+              </div>
+              <div className="cinema-fleet-metrics">
+                <span>
+                  <strong>{liveStrength.defenderShips}</strong>/{liveStrength.defenderInitialShips} naves
+                </span>
+                {liveStrength.defenderDrones > 0 && <span>+{liveStrength.defenderDrones} dr</span>}
+                <span>
+                  <strong>{liveStrength.defenderValue}</strong> cr
+                </span>
+              </div>
+            </div>
+          </div>
+
+          {/* Center: Act, Shot Type Badge & Director Caption */}
+          <div className="cinema-director-pill">
+            <div className="cinema-director-meta">
+              <span className="cinema-act-badge">
+                {currentShot ? formatActRoman(currentShot.act) : 'ACTO I'}
               </span>
-              {liveStrength.attackerDrones > 0 && <span>+{liveStrength.attackerDrones} dr</span>}
-              <span>
-                <strong>{liveStrength.attackerValue}</strong> cr
+              {currentShot && (
+                <>
+                  <span className="cinema-meta-sep">·</span>
+                  <span className="cinema-shot-badge">
+                    {formatShotTypeBadge(currentShot.shotType)}
+                  </span>
+                </>
+              )}
+              <span className="cinema-meta-sep">·</span>
+              <span className="cinema-director-title">
+                {title ?? battleLog.setup.planetName}
               </span>
+              {currentShot && currentShot.slowMoFactor < 1 && (
+                <span className="cinema-slowmo-badge">SLOW-MO</span>
+              )}
             </div>
+            <div className="cinema-caption">
+              {currentShot?.caption ?? `Combate en órbita sobre ${battleLog.setup.planetName}`}
+            </div>
+            {subtitle && <div className="cinema-subtitle">{subtitle}</div>}
           </div>
 
-          <div className="cinema-strength-bars">
-            <div className="cinema-bar-track" title="Fuerza viva del Atacante">
-              <div
-                className="cinema-bar-fill attacker"
-                style={{ width: `${attackerBarPct.toFixed(1)}%` }}
-              />
-            </div>
-            <div className="cinema-bar-track is-rtl" title="Fuerza viva del Defensor">
-              <div
-                className="cinema-bar-fill defender"
-                style={{ width: `${defenderBarPct.toFixed(1)}%` }}
-              />
-            </div>
+          {/* Right: Battle Scan Toggle, Pure Cinema Mode, Settings, Back */}
+          <div className="cinema-top-actions">
+            <button
+              type="button"
+              data-testid="scanner-toggle"
+              className={`cinema-btn cinema-btn-scanner ${scannerActive ? 'is-active' : ''}`}
+              onClick={toggleScanner}
+              title="Activar o desactivar Escáner Táctico de Batalla (Tecla S)"
+            >
+              <Radar size={15} />
+              <span>{scannerActive ? 'ESCÁNER ACTIVO (S)' : 'ACTIVAR ESCÁNER (S)'}</span>
+            </button>
+
+            <button
+              type="button"
+              className="cinema-btn cinema-btn-icon"
+              onClick={togglePureCinemaMode}
+              title="Modo Cine Puro — Ocultar HUD (Tecla H)"
+              aria-label="Modo Cine Puro"
+            >
+              <EyeOff size={15} />
+            </button>
+
+            <button
+              type="button"
+              className="cinema-btn cinema-btn-icon"
+              onClick={() => {
+                soundEngine.playUiClick();
+                onOpenSettings();
+              }}
+              title="Configuración de Audio y Gráficos"
+              aria-label="Configuración"
+            >
+              <Settings size={15} />
+            </button>
+
+            <button
+              type="button"
+              className="cinema-btn"
+              onClick={() => {
+                soundEngine.playUiClick();
+                onClose();
+              }}
+            >
+              <ArrowLeft size={15} />
+              <span>Salir</span>
+            </button>
           </div>
-
-          <div className="cinema-fleet-row">
-            <div className="cinema-fleet-side">
-              <span className="cinema-side-dot defender" />
-              <span className="cinema-fleet-name">{battleLog.setup.defender.playerName}</span>
-            </div>
-            <div className="cinema-fleet-metrics">
-              <span>
-                <strong>{liveStrength.defenderShips}</strong>/{liveStrength.defenderInitialShips} naves
-              </span>
-              {liveStrength.defenderDrones > 0 && <span>+{liveStrength.defenderDrones} dr</span>}
-              <span>
-                <strong>{liveStrength.defenderValue}</strong> cr
-              </span>
-            </div>
-          </div>
-        </div>
-
-        {/* Center: Act & Director Caption */}
-        <div className="cinema-director-pill">
-          <div className="cinema-director-meta">
-            <span className="cinema-act-badge">
-              {currentShot ? formatActRoman(currentShot.act) : 'ACTO I'}
-            </span>
-            <span>·</span>
-            <span>{title ?? battleLog.setup.planetName}</span>
-            {currentShot && currentShot.slowMoFactor < 1 && (
-              <span className="cinema-slowmo-badge">SLOW-MO</span>
-            )}
-          </div>
-          <div className="cinema-caption">
-            {currentShot?.caption ?? `Combate en órbita sobre ${battleLog.setup.planetName}`}
-          </div>
-          {subtitle && <div className="cinema-subtitle">{subtitle}</div>}
-        </div>
-
-        {/* Right: Battle Scan Toggle, Settings, Back */}
-        <div className="cinema-top-actions">
-          <button
-            type="button"
-            data-testid="scanner-toggle"
-            className={`cinema-btn cinema-btn-scanner ${scannerActive ? 'is-active' : ''}`}
-            onClick={toggleScanner}
-            title="Activar o desactivar Escáner Táctico de Batalla (Tecla S)"
-          >
-            <Radar size={15} />
-            <span>{scannerActive ? 'ESCÁNER ACTIVO (S)' : 'ACTIVAR ESCÁNER (S)'}</span>
-          </button>
-
-          <button
-            type="button"
-            className="cinema-btn cinema-btn-icon"
-            onClick={() => {
-              soundEngine.playUiClick();
-              onOpenSettings();
-            }}
-            title="Configuración de Audio y Gráficos"
-            aria-label="Configuración"
-          >
-            <Settings size={15} />
-          </button>
-
-          <button
-            type="button"
-            className="cinema-btn"
-            onClick={() => {
-              soundEngine.playUiClick();
-              onClose();
-            }}
-          >
-            <ArrowLeft size={15} />
-            <span>Salir</span>
-          </button>
-        </div>
-      </header>
+        </header>
+      )}
 
       {/* Right-Side Tactical Scanner Inspector Drawer */}
       {selectedEntry && selectedTelemetry && (
@@ -1210,8 +1636,32 @@ export const BattleCinemaView: React.FC<BattleCinemaViewProps> = ({
         </div>
       )}
 
+      {/* Live Tactical Event Ticker (last 2-3 major combat events) */}
+      {!pureCinemaMode && !showSummary && recentTickerEvents.length > 0 && (
+        <div className="cinema-event-ticker" aria-label="Registro táctico en vivo">
+          {recentTickerEvents.map((item) => (
+            <button
+              key={item.id}
+              type="button"
+              className={`cinema-ticker-item severity-${item.severity}`}
+              onClick={() => handleTickerClick(item)}
+              title={
+                item.focusEntityId
+                  ? 'Clic para enfocar e inspeccionar la nave'
+                  : 'Clic para saltar a este momento'
+              }
+            >
+              <span className="cinema-ticker-time">{formatTime(item.time)}</span>
+              <span className="cinema-ticker-tag">{item.tag}</span>
+              <span className="cinema-ticker-text">{item.text}</span>
+            </button>
+          ))}
+        </div>
+      )}
+
       {/* Bottom Transport & Narrative Timeline Scrubber */}
-      <footer className="cinema-bottom-hud">
+      {!pureCinemaMode && (
+        <footer className="cinema-bottom-hud">
         {/* Narrative Timeline Scrubber */}
         <div className="cinema-timeline-row">
           <div className="cinema-time-readout">
@@ -1360,7 +1810,8 @@ export const BattleCinemaView: React.FC<BattleCinemaViewProps> = ({
             </button>
           </div>
         </div>
-      </footer>
+        </footer>
+      )}
 
       {/* Post-Battle Summary Card */}
       {showSummary && (

@@ -70,7 +70,7 @@
   right: 0;
   z-index: 20;
   display: grid;
-  grid-template-columns: minmax(270px, 1fr) minmax(240px, 1.15fr) minmax(270px, 1fr);
+  grid-template-columns: minmax(256px, 0.9fr) minmax(340px, 1.45fr) minmax(256px, 0.9fr);
   align-items: center;
   gap: 14px;
   padding: 10px 18px;
@@ -186,6 +186,10 @@
   text-align: center;
   gap: 3px;
   padding: 7px 14px;
+  max-width: 620px;
+  width: 100%;
+  justify-self: center;
+  min-width: 0;
   background: rgba(14, 21, 32, 0.8);
   border: 1px solid var(--border-subtle, rgba(165, 195, 225, 0.16));
   border-radius: 6px;
@@ -195,17 +199,45 @@
 .cinema-director-meta {
   display: flex;
   align-items: center;
-  gap: 8px;
+  justify-content: center;
+  flex-wrap: nowrap;
+  gap: 7px;
+  max-width: 100%;
+  overflow: hidden;
   font-family: var(--font-mono, 'Cascadia Code', 'Consolas', monospace);
   font-size: 10px;
-  letter-spacing: 0.12em;
+  letter-spacing: 0.1em;
   text-transform: uppercase;
+  white-space: nowrap;
   color: var(--text-secondary, #8fa3b8);
+}
+
+.cinema-meta-sep {
+  flex-shrink: 0;
+  white-space: nowrap;
+  opacity: 0.65;
 }
 
 .cinema-act-badge {
   color: var(--amber, #e8a838);
   font-weight: 700;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.cinema-shot-badge {
+  color: #7dd3fc;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.cinema-director-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .cinema-slowmo-badge {
@@ -215,6 +247,8 @@
   border: 1px solid rgba(232, 168, 56, 0.5);
   color: var(--amber, #e8a838);
   font-weight: 700;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .cinema-caption {
@@ -332,22 +366,99 @@
   overflow: hidden;
 }
 
-.cinema-scan-banner {
+.cinema-scan-header-stack {
   position: absolute;
-  top: 76px;
+  top: 96px;
   left: 18px;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  z-index: 16;
+  pointer-events: none;
+}
+
+.cinema-scan-banner {
   display: inline-flex;
   align-items: center;
   gap: 8px;
   padding: 5px 10px;
   border-radius: 4px;
-  background: rgba(8, 18, 30, 0.82);
+  background: rgba(8, 18, 30, 0.84);
   border: 1px solid rgba(56, 189, 248, 0.42);
   font-family: var(--font-mono, 'Cascadia Code', 'Consolas', monospace);
   font-size: 11px;
   letter-spacing: 0.06em;
   color: #bae6fd;
   pointer-events: none;
+  backdrop-filter: blur(6px);
+}
+
+.cinema-scan-filters {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px;
+  border-radius: 5px;
+  background: rgba(8, 14, 24, 0.84);
+  border: 1px solid rgba(165, 195, 225, 0.2);
+  backdrop-filter: blur(8px);
+  pointer-events: auto;
+}
+
+.cinema-filter-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 3px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-secondary, #8fa3b8);
+  font-family: var(--font-mono, 'Cascadia Code', 'Consolas', monospace);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  cursor: pointer;
+  transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+
+.cinema-filter-pill:hover {
+  background: rgba(27, 42, 63, 0.7);
+  color: var(--text-primary, #edf2f7);
+}
+
+.cinema-filter-pill.is-active {
+  background: rgba(56, 189, 248, 0.2);
+  border-color: rgba(56, 189, 248, 0.55);
+  color: #e0f2fe;
+}
+
+.cinema-filter-pill.is-toggle.is-active {
+  background: rgba(45, 212, 191, 0.16);
+  border-color: rgba(45, 212, 191, 0.48);
+  color: #99f6e4;
+}
+
+.cinema-filter-divider {
+  width: 1px;
+  height: 14px;
+  background: rgba(165, 195, 225, 0.2);
+  margin: 0 2px;
+}
+
+.cinema-filter-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: rgba(143, 163, 184, 0.45);
+}
+
+.cinema-filter-pill.is-toggle.is-active .cinema-filter-dot {
+  background: #2dd4bf;
+  box-shadow: 0 0 6px rgba(45, 212, 191, 0.7);
 }
 
 .cinema-scan-dot {
@@ -410,6 +521,16 @@
   cursor: pointer;
   outline: none;
   will-change: transform;
+  z-index: 2;
+}
+
+.cinema-marker.is-hovered {
+  z-index: 6;
+}
+
+.cinema-marker.is-selected {
+  --marker-color: #e8a838;
+  z-index: 7;
 }
 
 .cinema-marker-box {
@@ -469,11 +590,6 @@
   --marker-color: #f43f5e;
 }
 
-.cinema-marker.is-selected {
-  --marker-color: #e8a838;
-  z-index: 4;
-}
-
 .cinema-marker.is-selected .cinema-marker-box {
   background: rgba(232, 168, 56, 0.1);
 }
@@ -485,6 +601,60 @@
 .cinema-marker.is-drone .cinema-marker-corner {
   width: 4px;
   height: 4px;
+}
+
+/* Compact diamond pips + micro HP dots for Strikers & Drones (zero label clutter) */
+.cinema-marker-pip {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+}
+
+.cinema-pip-diamond {
+  width: 8px;
+  height: 8px;
+  border: 1.5px solid var(--marker-color, #38bdf8);
+  background: rgba(8, 12, 18, 0.55);
+  transform: rotate(45deg);
+  transition: transform 0.12s ease, background 0.12s ease;
+}
+
+.cinema-marker.is-drone .cinema-pip-diamond {
+  width: 5px;
+  height: 5px;
+  border-width: 1px;
+}
+
+.cinema-marker-pip.is-cloaked .cinema-pip-diamond {
+  border-style: dashed;
+  opacity: 0.78;
+}
+
+.cinema-micro-hp-dot {
+  position: absolute;
+  bottom: 0;
+  left: 50%;
+  transform: translateX(-50%);
+  width: 4px;
+  height: 4px;
+  border-radius: 50%;
+  box-shadow: 0 0 4px rgba(0, 0, 0, 0.9);
+}
+
+.cinema-micro-hp-dot.hp-high {
+  background: #2dd4bf;
+}
+
+.cinema-micro-hp-dot.hp-mid {
+  background: #e8a838;
+}
+
+.cinema-micro-hp-dot.hp-low {
+  background: #f43f5e;
 }
 
 .cinema-marker-bars {
@@ -583,10 +753,10 @@
 
 .cinema-inspector {
   position: absolute;
-  top: 76px;
+  top: 96px;
   right: 18px;
   width: 336px;
-  max-height: calc(100vh - 196px);
+  max-height: calc(100vh - 216px);
   overflow-y: auto;
   z-index: 24;
   background: rgba(14, 21, 32, 0.94);
@@ -1312,6 +1482,136 @@
   margin-top: 6px;
 }
 
+/* ============================================================================
+   Live Tactical Event Ticker (Bottom-Left)
+   ============================================================================ */
+
+.cinema-event-ticker {
+  position: absolute;
+  left: 18px;
+  bottom: 106px;
+  z-index: 21;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 5px;
+  max-width: min(410px, calc(100vw - 380px));
+  pointer-events: none;
+}
+
+.cinema-ticker-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  max-width: 100%;
+  padding: 5px 9px;
+  border-radius: 4px;
+  border: 1px solid rgba(165, 195, 225, 0.16);
+  border-left: 3px solid var(--cyan, #38bdf8);
+  background: rgba(8, 13, 22, 0.78);
+  color: var(--text-primary, #edf2f7);
+  font-family: inherit;
+  font-size: 11px;
+  line-height: 1.25;
+  text-align: left;
+  cursor: pointer;
+  pointer-events: auto;
+  backdrop-filter: blur(8px);
+  transition: background 0.14s ease, border-color 0.14s ease, transform 0.14s ease;
+}
+
+.cinema-ticker-item:hover {
+  background: rgba(18, 29, 46, 0.94);
+  border-color: rgba(165, 195, 225, 0.36);
+  transform: translateX(2px);
+}
+
+.cinema-ticker-item.severity-critical {
+  border-left-color: var(--crimson, #f43f5e);
+}
+
+.cinema-ticker-item.severity-tactical {
+  border-left-color: var(--amber, #e8a838);
+}
+
+.cinema-ticker-item.severity-info {
+  border-left-color: var(--cyan, #38bdf8);
+}
+
+.cinema-ticker-time {
+  font-family: var(--font-mono, 'Cascadia Code', 'Consolas', monospace);
+  font-variant-numeric: tabular-nums;
+  font-size: 10px;
+  color: var(--text-muted, #6f849c);
+  flex-shrink: 0;
+}
+
+.cinema-ticker-tag {
+  font-family: var(--font-mono, 'Cascadia Code', 'Consolas', monospace);
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  padding: 1px 5px;
+  border-radius: 2px;
+  background: rgba(56, 189, 248, 0.16);
+  color: #7dd3fc;
+  flex-shrink: 0;
+}
+
+.cinema-ticker-item.severity-critical .cinema-ticker-tag {
+  background: rgba(244, 63, 94, 0.2);
+  color: #fda4af;
+}
+
+.cinema-ticker-item.severity-tactical .cinema-ticker-tag {
+  background: rgba(232, 168, 56, 0.18);
+  color: #fcd34d;
+}
+
+.cinema-ticker-text {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--text-primary, #edf2f7);
+}
+
+/* ============================================================================
+   Pure Cinema Mode Restore Pill
+   ============================================================================ */
+
+.cinema-restore-hud-btn {
+  position: absolute;
+  top: 14px;
+  right: 16px;
+  z-index: 30;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 4px;
+  border: 1px solid rgba(165, 195, 225, 0.24);
+  background: rgba(8, 12, 18, 0.72);
+  color: #cbd5e1;
+  font-family: var(--font-mono, 'Cascadia Code', 'Consolas', monospace);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  cursor: pointer;
+  opacity: 0.22;
+  backdrop-filter: blur(6px);
+  transition: opacity 0.2s ease, background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+.cinema-restore-hud-btn:hover,
+.cinema-restore-hud-btn:focus-visible {
+  opacity: 0.96;
+  background: rgba(14, 21, 32, 0.92);
+  border-color: rgba(56, 189, 248, 0.55);
+  color: #ffffff;
+}
+
 @media (max-width: 960px) {
   .cinema-top-hud {
     grid-template-columns: 1fr;
@@ -1327,5 +1627,10 @@
     top: auto;
     bottom: 112px;
     max-height: 46vh;
+  }
+
+  .cinema-event-ticker {
+    max-width: calc(100vw - 36px);
+    bottom: 124px;
   }
 }

@@ -97,6 +97,18 @@ interface SimEntity {
   orbitPhase: number;
   orbitSign: number;
   strafeY: number;
+  rollRad: number;
+  evasiveRollTimer: number;
+  evasiveRollElapsed: number;
+  evasiveRollDuration: number;
+  evasiveRollDir: number;
+  evasiveCooldown: number;
+  crippleTime: number;
+  listSign: number;
+  echelonY: number;
+  diveFreq: number;
+  diveAmp: number;
+  warpEmitted: boolean;
   plannedWaves: PlannedDroneWave[];
   droneLaunchEventEmitted: boolean;
   totalPlannedDrones: number;
@@ -120,9 +132,9 @@ function distSq(a: Vec3, b: Vec3): number {
 
 /**
  * Computes a unit quaternion rotating local +Z (0, 0, 1) to align with
- * normalized forward vector (fx, fy, fz) with minimal roll.
+ * normalized forward vector (fx, fy, fz), rolled around the forward axis by rollRad.
  */
-function forwardToQuaternion(fx: number, fy: number, fz: number): Quat {
+function forwardToQuaternion(fx: number, fy: number, fz: number, rollRad = 0): Quat {
   const len = Math.hypot(fx, fy, fz);
   let zx = 0;
   let zy = 0;
@@ -159,9 +171,27 @@ function forwardToQuaternion(fx: number, fy: number, fz: number): Quat {
   }
 
   // trueUp = forward x right
-  const ux = zy * rz - zz * ry;
-  const uy = zz * rx - zx * rz;
-  const uz = zx * ry - zy * rx;
+  let ux = zy * rz - zz * ry;
+  let uy = zz * rx - zx * rz;
+  let uz = zx * ry - zy * rx;
+
+  // Apply bank/roll rotation around local forward axis (+Z)
+  if (Math.abs(rollRad) > 1e-5) {
+    const c = Math.cos(rollRad);
+    const s = Math.sin(rollRad);
+    const r2x = rx * c + ux * s;
+    const r2y = ry * c + uy * s;
+    const r2z = rz * c + uz * s;
+    const u2x = -rx * s + ux * c;
+    const u2y = -ry * s + uy * c;
+    const u2z = -rz * s + uz * c;
+    rx = r2x;
+    ry = r2y;
+    rz = r2z;
+    ux = u2x;
+    uy = u2y;
+    uz = u2z;
+  }
 
   // Rotation matrix columns: [right, trueUp, forward]
   const m00 = rx;
@@ -215,6 +245,31 @@ function forwardToQuaternion(fx: number, fy: number, fz: number): Quat {
   };
 }
 
+/**
+ * Staggered FTL arrival wave windows per hull class (snapped to tick steps):
+ * - Vanguard (Strikers / Gunships): 0.2..0.8s (within 0.15..0.9s)
+ * - Line & Siege (Cruisers / Artillery): 0.8..1.6s
+ * - Capital Titans (Factories / Battleships / Dreadnaughts): 1.4..2.6s
+ */
+function getWarpWaveWindow(hullId: HullId): [number, number] {
+  switch (hullId) {
+    case 'striker':
+      return [0.2, 0.8];
+    case 'gunship':
+      return [0.4, 0.8];
+    case 'cruiser':
+      return [0.8, 1.4];
+    case 'artillery':
+      return [1.0, 1.6];
+    case 'factory':
+      return [1.4, 1.8];
+    case 'battleship':
+      return [1.6, 2.2];
+    case 'dreadnaught':
+      return [2.0, 2.6];
+  }
+}
+
 function getFormationBandX(hullId: HullId): [number, number] {
   switch (hullId) {
     case 'artillery':
@@ -242,15 +297,24 @@ function getFormationSpreadYZ(hullId: HullId): { maxY: number; maxZ: number } {
       return { maxY: 26, maxZ: 68 };
     case 'battleship':
     case 'dreadnaught':
-      return { maxY: 20, maxZ: 54 };
+      return { maxY: 28, maxZ: 54 };
     case 'artillery':
     case 'factory':
-      return { maxY: 24, maxZ: 72 };
+      return { maxY: 28, maxZ: 72 };
   }
 }
 
 function isCapitalHull(hullId: HullId): boolean {
   return hullId === 'battleship' || hullId === 'dreadnaught' || hullId === 'factory';
+}
+
+function isListableHull(hullId: HullId): boolean {
+  return (
+    hullId === 'cruiser' ||
+    hullId === 'battleship' ||
+    hullId === 'dreadnaught' ||
+    hullId === 'factory'
+  );
 }
 
 function getRawDroneCount(bp: ShipBlueprint): number {
@@ -375,6 +439,7 @@ function spawnFleetEntities(
   for (const [hullId, list] of byHull.entries()) {
     const [xMin, xMax] = getFormationBandX(hullId);
     const { maxY, maxZ } = getFormationSpreadYZ(hullId);
+    const [wMin, wMax] = getWarpWaveWindow(hullId);
     const count = list.length;
 
     for (let i = 0; i < count; i++) {
@@ -383,15 +448,30 @@ function spawnFleetEntities(
       const weapon = WEAPONS[bp.weaponId];
       const special = SPECIALS[bp.specialId];
 
-      // Distribute across Z and Y cleanly with deterministic jitter
+      // Distribute across Z and commanding high/low Y echelons with deterministic jitter
       const frac = count === 1 ? 0.5 : i / (count - 1);
       const baseZ = (frac * 2 - 1) * maxZ * 0.85;
-      const layer = (i % 3) - 1;
-      const baseY = layer * (maxY * 0.45);
+
+      let echelonY: number;
+      if (isCapitalHull(bp.hullId)) {
+        // Staggered high/low commanding capital echelons (high/low alternating, mid for 3rd)
+        if (count === 1) {
+          echelonY = (fleet.side === 'attacker' ? 1 : -1) * rng.range(12, 20);
+        } else {
+          const pattern = i % 3 === 0 ? 1 : i % 3 === 1 ? -1 : 0;
+          echelonY =
+            pattern === 0
+              ? rng.range(-6, 6)
+              : pattern * rng.range(18, 28);
+        }
+      } else {
+        const layer = (i % 3) - 1;
+        echelonY = layer * (maxY * 0.52);
+      }
 
       const xMag = rng.range(xMin, xMax);
       const x = sideSign * xMag;
-      const y = clamp(baseY + rng.range(-maxY * 0.35, maxY * 0.35), -45, 45);
+      const y = clamp(echelonY + rng.range(-maxY * 0.28, maxY * 0.28), -45, 45);
       const z = clamp(baseZ + rng.range(-10, 10), -95, 95);
 
       const maxHp = round2(hull.baseHp * faction.hpMultiplier * (1 + special.hpBonusPct));
@@ -402,7 +482,16 @@ function spawnFleetEntities(
         hull.speed * faction.speedMultiplier * (1 + special.speedBonusPct) * SPEED_SCALE;
       const evasion = clamp(hull.evasion + special.evasionBonus, 0, 0.82);
 
-      const q = forwardToQuaternion(forwardX, 0, 0);
+      // Staggered FTL warp-in arrival time snapped cleanly to simulation tick steps
+      const rawSpawn =
+        count === 1
+          ? wMin + rng.range(0, Math.min(0.2, wMax - wMin))
+          : wMin + frac * (wMax - wMin) + rng.range(-0.1, 0.1);
+      const snappedSpawn = round2(
+        clamp(Math.round(rawSpawn / SIM_TICK_DT) * SIM_TICK_DT, wMin, wMax),
+      );
+
+      const q = forwardToQuaternion(forwardX, 0, 0, 0);
       const index = entities.length;
       const id = `${fleet.side}-ship-${index}`;
 
@@ -422,7 +511,7 @@ function spawnFleetEntities(
         maxShield,
         cost: bp.totalCost,
         radius: hull.radius,
-        spawnTime: 0,
+        spawnTime: snappedSpawn,
         deathTime: null,
         killedById: null,
         killedByName: null,
@@ -431,6 +520,19 @@ function spawnFleetEntities(
         kills: 0,
       };
 
+      const diveAmp =
+        bp.hullId === 'striker'
+          ? rng.range(32, 54)
+          : bp.hullId === 'gunship'
+            ? rng.range(18, 28)
+            : rng.range(6, 12);
+      const diveFreq =
+        bp.hullId === 'striker'
+          ? rng.range(0.55, 0.92)
+          : bp.hullId === 'gunship'
+            ? rng.range(0.45, 0.72)
+            : rng.range(0.22, 0.35);
+
       const entity: SimEntity = {
         index,
         meta,
@@ -438,7 +540,7 @@ function spawnFleetEntities(
         x,
         y,
         z,
-        vx: forwardX * maxSpeed * 0.5,
+        vx: forwardX * maxSpeed * 0.9,
         vy: 0,
         vz: 0,
         fx: forwardX,
@@ -466,10 +568,22 @@ function spawnFleetEntities(
         lastDamagedTime: -999,
         lastShieldHitEventTime: -999,
         alive: true,
-        active: true,
+        active: snappedSpawn <= 0,
         orbitPhase: rng.range(0, Math.PI * 2),
         orbitSign: rng.chance(0.5) ? 1 : -1,
         strafeY: rng.range(-1, 1),
+        rollRad: 0,
+        evasiveRollTimer: 0,
+        evasiveRollElapsed: 0,
+        evasiveRollDuration: 1.0,
+        evasiveRollDir: rng.chance(0.5) ? 1 : -1,
+        evasiveCooldown: rng.range(1.2, 3.6),
+        crippleTime: 0,
+        listSign: rng.chance(0.5) ? 1 : -1,
+        echelonY: clamp(echelonY, -36, 36),
+        diveFreq,
+        diveAmp,
+        warpEmitted: false,
         plannedWaves: [],
         droneLaunchEventEmitted: false,
         totalPlannedDrones: 0,
@@ -521,13 +635,14 @@ function spawnFleetEntities(
         allSizes.push(k < remainder ? baseSize + 1 : baseSize);
       }
 
-      // Distribute into 3 waves across t = [1.6s .. 3.4s] snapped to tick steps
+      // Distribute into 3 waves across t = [1.8s .. 3.4s], strictly after parent factory warp-in
       const waveCount = Math.min(3, allSizes.length);
-      const waveOffset = Math.floor(rng.range(0, 3)) * SIM_TICK_DT; // 0, 0.2, or 0.4s stagger
+      const minAfterWarp = round2(Math.max(1.8, entity.meta.spawnTime + 0.4));
+      const waveOffset = Math.floor(rng.range(0, 2)) * SIM_TICK_DT; // 0 or 0.2s stagger
       const waveTimes = [
-        round2(1.6 + waveOffset),
-        round2(2.4 + waveOffset * 0.5),
-        round2(3.0 + waveOffset),
+        round2(clamp(minAfterWarp + waveOffset, 1.6, 2.4)),
+        round2(clamp(minAfterWarp + 0.6 + waveOffset, 2.2, 3.0)),
+        round2(clamp(minAfterWarp + 1.2 + waveOffset, 2.8, 3.4)),
       ];
       for (let w = 0; w < waveCount; w++) {
         entity.plannedWaves.push({
@@ -683,16 +798,30 @@ export function simulateBattle(setup: BattleSetup): BattleLog {
   const atkSpawn = spawnFleetEntities(setup.attacker, entities, rng);
   const defSpawn = spawnFleetEntities(setup.defender, entities, rng);
 
-  pushEvent(0, 'warp_in', {
-    position: atkSpawn.centroid,
-    side: 'attacker',
-    label: `${setup.attacker.playerName} arrives at ${setup.planetName}`,
-  });
-  pushEvent(0, 'warp_in', {
-    position: defSpawn.centroid,
-    side: 'defender',
-    label: `${setup.defender.playerName} forms defensive perimeter`,
-  });
+  const isDegenerateEmpty = atkSpawn.shipCount === 0 || defSpawn.shipCount === 0;
+  if (isDegenerateEmpty) {
+    for (const e of entities) {
+      e.active = true;
+      e.meta.spawnTime = 0;
+      e.warpEmitted = true;
+    }
+    if (atkSpawn.shipCount > 0) {
+      pushEvent(0, 'warp_in', {
+        position: atkSpawn.centroid,
+        targetPosition: [atkSpawn.centroid[0] + 35, atkSpawn.centroid[1], atkSpawn.centroid[2]],
+        side: 'attacker',
+        label: `${setup.attacker.playerName} arrives at ${setup.planetName}`,
+      });
+    }
+    if (defSpawn.shipCount > 0) {
+      pushEvent(0, 'warp_in', {
+        position: defSpawn.centroid,
+        targetPosition: [defSpawn.centroid[0] - 35, defSpawn.centroid[1], defSpawn.centroid[2]],
+        side: 'defender',
+        label: `${setup.defender.playerName} forms defensive perimeter`,
+      });
+    }
+  }
 
   // Track sides separately for fast iteration
   const attackerList: SimEntity[] = [];
@@ -969,6 +1098,18 @@ export function simulateBattle(setup: BattleSetup): BattleLog {
         orbitPhase: rng.range(0, Math.PI * 2),
         orbitSign: rng.chance(0.5) ? 1 : -1,
         strafeY: rng.range(-1, 1),
+        rollRad: 0,
+        evasiveRollTimer: 0,
+        evasiveRollElapsed: 0,
+        evasiveRollDuration: 0.8,
+        evasiveRollDir: rng.chance(0.5) ? 1 : -1,
+        evasiveCooldown: rng.range(1.4, 4.0),
+        crippleTime: 0,
+        listSign: rng.chance(0.5) ? 1 : -1,
+        echelonY: dy,
+        diveFreq: rng.range(0.85, 1.45),
+        diveAmp: rng.range(30, 55),
+        warpEmitted: true,
         plannedWaves: [],
         droneLaunchEventEmitted: true,
         totalPlannedDrones: 0,
@@ -1008,13 +1149,64 @@ export function simulateBattle(setup: BattleSetup): BattleLog {
   let currentTime = 0;
   const maxSteps = Math.round(MAX_BATTLE_DURATION / SIM_TICK_DT);
 
-  if (atkSpawn.shipCount === 0 || defSpawn.shipCount === 0) {
+  // Track striker warp flash throttling so dense fighter wings don't flood VFX pools
+  let atkStrikerWarpCount = 0;
+  let defStrikerWarpCount = 0;
+  const atkStrikerTotal = attackerList.filter((e) => e.meta.hullId === 'striker').length;
+  const defStrikerTotal = defenderList.filter((e) => e.meta.hullId === 'striker').length;
+  const atkStrikerWarpStep = atkStrikerTotal > 14 ? 2 : 1;
+  const defStrikerWarpStep = defStrikerTotal > 14 ? 2 : 1;
+
+  if (isDegenerateEmpty) {
     currentTime = SIM_TICK_DT;
     recordSnapshot(currentTime);
     combatEndedAt = 0;
   } else {
     for (let step = 1; step <= maxSteps; step++) {
       currentTime = round2(step * SIM_TICK_DT);
+
+      // 0. Staggered cinematic FTL warp-in wave activation (0.2s .. 2.6s)
+      if (currentTime <= 3.0) {
+        for (let i = 0; i < entities.length; i++) {
+          const e = entities[i];
+          if (!e.alive || e.active || e.meta.isDrone) continue;
+          if (currentTime >= e.meta.spawnTime - 1e-6) {
+            e.active = true;
+            // Arrival impulse surging out of hyperspace
+            e.vx = e.fx * e.maxSpeed * 1.18;
+            e.vy = 0;
+            e.vz = 0;
+
+            if (!e.warpEmitted) {
+              e.warpEmitted = true;
+              let shouldEmit = true;
+              if (e.meta.hullId === 'striker') {
+                if (e.meta.side === 'attacker') {
+                  shouldEmit = atkStrikerWarpCount % atkStrikerWarpStep === 0;
+                  atkStrikerWarpCount++;
+                } else {
+                  shouldEmit = defStrikerWarpCount % defStrikerWarpStep === 0;
+                  defStrikerWarpCount++;
+                }
+              }
+              if (shouldEmit) {
+                const fwdScale = isCapitalHull(e.meta.hullId) ? 45 : 32;
+                pushEvent(currentTime, 'warp_in', {
+                  actorId: e.meta.id,
+                  position: [round2(e.x), round2(e.y), round2(e.z)],
+                  targetPosition: [
+                    round2(e.x + e.fx * fwdScale),
+                    round2(e.y + e.fy * fwdScale),
+                    round2(e.z + e.fz * fwdScale),
+                  ],
+                  side: e.meta.side,
+                  label: `${e.meta.blueprintName} flashes out of FTL`,
+                });
+              }
+            }
+          }
+        }
+      }
 
       // 1. Launch scheduled drone waves from alive carriers
       const initialCountAtTickStart = entities.length;
@@ -1027,21 +1219,30 @@ export function simulateBattle(setup: BattleSetup): BattleLog {
         }
       }
 
-      // Count alive entities per side
+      // Count alive entities per side (including pending warp-in waves so a side never loses before arriving)
       let atkAlive = 0;
       let defAlive = 0;
       for (let i = 0; i < attackerList.length; i++) {
-        if (attackerList[i].alive && attackerList[i].active) atkAlive++;
+        if (attackerList[i].alive) atkAlive++;
       }
       for (let i = 0; i < defenderList.length; i++) {
-        if (defenderList[i].alive && defenderList[i].active) defAlive++;
+        if (defenderList[i].alive) defAlive++;
       }
 
       if (combatEndedAt === null && (atkAlive === 0 || defAlive === 0)) {
         combatEndedAt = currentTime;
       }
 
-      // 2. Update timers, cloaks, hacking, shield regen, and steering
+      // Build lightweight incoming-threat counts for evasive fighter jinks & barrel-rolls
+      const targetedByCount = new Uint16Array(entities.length);
+      for (let i = 0; i < entities.length; i++) {
+        const e = entities[i];
+        if (e.alive && e.active && e.targetIndex !== null && e.targetIndex < targetedByCount.length) {
+          targetedByCount[e.targetIndex]++;
+        }
+      }
+
+      // 2. Update timers, cloaks, hacking, shield regen, 3D flight dynamics, banking & listing
       for (let i = 0; i < entities.length; i++) {
         const e = entities[i];
         if (!e.alive || !e.active) continue;
@@ -1115,7 +1316,26 @@ export function simulateBattle(setup: BattleSetup): BattleLog {
           e.retargetTimer = e.meta.isDrone ? rng.range(0.8, 1.6) : rng.range(1.0, 2.0);
         }
 
-        // Desired velocity / 3D steering
+        // Save previous heading for lateral angular-velocity banking computation
+        const prevFx = e.fx;
+        const prevFy = e.fy;
+        const prevFz = e.fz;
+
+        const isAgile = e.meta.isDrone || e.meta.hullId === 'striker';
+        const isGunship = !e.meta.isDrone && e.meta.hullId === 'gunship';
+        const isCap = !e.meta.isDrone && isCapitalHull(e.meta.hullId);
+        const canList = !e.meta.isDrone && isListableHull(e.meta.hullId);
+        const hpRatio = e.hp / Math.max(1, e.meta.maxHp);
+        const isCrippled = canList && hpRatio < 0.22;
+
+        if (isCrippled) {
+          e.crippleTime += SIM_TICK_DT;
+        }
+        const crippleProgress = isCrippled
+          ? clamp(Math.max((0.22 - hpRatio) / 0.22, e.crippleTime / 2.5), 0, 1)
+          : 0;
+
+        // Desired velocity / dynamic 3D steering
         let desiredX: number;
         let desiredY: number;
         let desiredZ: number;
@@ -1126,42 +1346,123 @@ export function simulateBattle(setup: BattleSetup): BattleLog {
           const dz = target.z - e.z;
           const dist = Math.hypot(dx, dy, dz) || 1;
           const prefRange = getPreferredRange(e);
+          const weaponRange = WEAPONS[e.meta.weaponId].range;
 
           // Unit vector toward target
           const nx = dx / dist;
           const ny = dy / dist;
           const nz = dz / dist;
 
-          // Tangent vector in XZ plane for orbiting/strafing
+          // Tangent vector in XZ plane for orbiting/strafing/broadsides
           const tx = -nz * e.orbitSign;
           const tz = nx * e.orbitSign;
-          const bob = Math.sin(currentTime * (e.meta.isDrone ? 1.8 : 0.7) + e.orbitPhase);
 
-          if (dist > prefRange * 1.15) {
-            // Approach with subtle flanking weave
-            const weave = e.meta.hullId === 'striker' || e.meta.isDrone ? 0.35 : 0.14;
-            desiredX = nx + tx * weave;
-            desiredY = ny + bob * weave * 0.5;
-            desiredZ = nz + tz * weave;
-          } else if (dist < prefRange * 0.65 && e.meta.hullId === 'artillery') {
-            // Artillery kites back slightly while firing
-            desiredX = -nx * 0.6 + tx * 0.75;
-            desiredY = bob * 0.25;
-            desiredZ = -nz * 0.6 + tz * 0.75;
+          if (isAgile) {
+            // Sweeping 3D sinusoidal diving/climbing attack passes (Y amplitude ±30–55 around target)
+            const ampScale = e.cloaked
+              ? 0.42
+              : dist > weaponRange * 0.78
+                ? 0.55
+                : 1.0;
+            const diveWave = Math.sin(currentTime * e.diveFreq + e.orbitPhase);
+            const diveTargetY = clamp(target.y + diveWave * e.diveAmp * ampScale, -72, 72);
+            const vertPull = clamp((diveTargetY - e.y) / 26, -0.95, 0.95);
+
+            // Evasive barrel-rolls & lateral jinks when targeted or hit
+            if (e.evasiveCooldown > 0) {
+              e.evasiveCooldown = Math.max(0, e.evasiveCooldown - SIM_TICK_DT);
+            }
+            const underFire =
+              currentTime - e.lastDamagedTime <= 0.6 ||
+              (targetedByCount[e.index] > 0 && dist < 95);
+            if (e.evasiveRollTimer <= 0 && e.evasiveCooldown <= 0 && underFire && !e.cloaked) {
+              const jinkChance = e.meta.isDrone ? 0.16 : 0.28;
+              if (rng.chance(jinkChance)) {
+                e.evasiveRollDuration = e.meta.isDrone ? 0.8 : 1.0;
+                e.evasiveRollTimer = e.evasiveRollDuration;
+                e.evasiveRollElapsed = 0;
+                e.evasiveRollDir = rng.chance(0.5) ? 1 : -1;
+                e.evasiveCooldown = rng.range(3.0, 5.6);
+                if (rng.chance(0.5)) {
+                  e.orbitSign = -e.orbitSign;
+                }
+              }
+            }
+
+            if (dist > prefRange * 1.18) {
+              const weave = e.cloaked ? 0.2 : 0.42;
+              desiredX = nx + tx * weave;
+              desiredY = ny * 0.4 + vertPull * 0.72;
+              desiredZ = nz + tz * weave;
+            } else {
+              // Swoop over & under capital targets with dynamic radial pass waves
+              const passWave = Math.cos(currentTime * e.diveFreq * 0.82 + e.orbitPhase);
+              const radialPull =
+                clamp((dist - prefRange) / Math.max(10, prefRange), -0.45, 0.52) +
+                passWave * 0.24;
+              desiredX = tx * 0.96 + nx * radialPull;
+              desiredY = vertPull * 0.88 + passWave * 0.18;
+              desiredZ = tz * 0.96 + nz * radialPull;
+            }
+
+            // Sharp lateral & vertical evasive jink impulse during barrel-roll
+            if (e.evasiveRollTimer > 0) {
+              const jinkStrength = e.meta.isDrone ? 0.45 : 0.62;
+              desiredX += tx * e.evasiveRollDir * jinkStrength;
+              desiredY += e.evasiveRollDir * 0.32;
+              desiredZ += tz * e.evasiveRollDir * jinkStrength;
+            }
+          } else if (isGunship) {
+            const diveWave = Math.sin(currentTime * e.diveFreq + e.orbitPhase);
+            const diveTargetY = clamp(target.y + diveWave * e.diveAmp, -56, 56);
+            const vertPull = clamp((diveTargetY - e.y) / 30, -0.72, 0.72);
+            if (dist > prefRange * 1.15) {
+              desiredX = nx + tx * 0.28;
+              desiredY = ny * 0.4 + vertPull * 0.52;
+              desiredZ = nz + tz * 0.28;
+            } else {
+              const radialPull = clamp((dist - prefRange) / Math.max(10, prefRange), -0.4, 0.5);
+              desiredX = tx * 0.92 + nx * radialPull;
+              desiredY = vertPull * 0.65;
+              desiredZ = tz * 0.92 + nz * radialPull;
+            }
           } else {
-            // Orbit / dogfight sweep around engagement envelope
-            const radialPull = clamp((dist - prefRange) / Math.max(10, prefRange), -0.4, 0.5);
-            const vertAmp = e.meta.isDrone || e.meta.hullId === 'striker' ? 0.45 : 0.18;
-            desiredX = tx * 0.9 + nx * radialPull;
-            desiredY = ny * 0.4 + bob * vertAmp + e.strafeY * 0.12;
-            desiredZ = tz * 0.9 + nz * radialPull;
+            // Cruisers, Artillery, Battleships, Dreadnaughts, Factories:
+            // Hold commanding high/low battle echelons and angle for dramatic broadsides
+            const targetEchelonY =
+              e.echelonY + Math.sin(currentTime * e.diveFreq + e.orbitPhase) * 5.0;
+            const echelonPull = clamp((targetEchelonY - e.y) / 34, -0.32, 0.32);
+
+            if (dist > prefRange * 1.15) {
+              const weave = isCap ? 0.12 : 0.18;
+              desiredX = nx + tx * weave;
+              desiredY = echelonPull;
+              desiredZ = nz + tz * weave;
+            } else if (dist < prefRange * 0.65 && e.meta.hullId === 'artillery') {
+              // Artillery kites back slightly while holding high/low firing echelon
+              desiredX = -nx * 0.6 + tx * 0.75;
+              desiredY = echelonPull;
+              desiredZ = -nz * 0.6 + tz * 0.75;
+            } else {
+              // Broadside presentation angle so massive capital flanks rake across the battle line
+              const radialPull = clamp((dist - prefRange) / Math.max(12, prefRange), -0.36, 0.45);
+              const broadsideTangent = isCap ? 0.82 : 0.88;
+              desiredX = tx * broadsideTangent + nx * radialPull;
+              desiredY = echelonPull;
+              desiredZ = tz * broadsideTangent + nz * radialPull;
+            }
           }
         } else {
           // Victory glide forward
           const dirX = e.meta.side === 'attacker' ? 1 : -1;
           desiredX = dirX;
-          desiredY = Math.sin(currentTime * 0.5 + e.orbitPhase) * 0.1;
-          desiredZ = Math.cos(currentTime * 0.4 + e.orbitPhase) * 0.18;
+          desiredY = Math.sin(currentTime * 0.5 + e.orbitPhase) * 0.12;
+          desiredZ = Math.cos(currentTime * 0.4 + e.orbitPhase) * 0.2;
+        }
+
+        // Crippled capital ships pitch nose-down as attitude thrusters fail
+        if (isCrippled) {
+          desiredY -= 0.34 * crippleProgress;
         }
 
         // Soft separation from nearby large allies (skip for drones for O(N) performance)
@@ -1205,7 +1506,11 @@ export function simulateBattle(setup: BattleSetup): BattleLog {
         desiredZ /= dLen;
 
         // Smooth heading turn using turnRate
-        const turnAlpha = clamp(e.turnRate * SIM_TICK_DT * 0.65, 0.08, 0.85);
+        const turnAlpha = clamp(
+          e.turnRate * SIM_TICK_DT * (isCrippled ? 0.35 : 0.65),
+          0.06,
+          0.85,
+        );
         e.fx = e.fx + (desiredX - e.fx) * turnAlpha;
         e.fy = e.fy + (desiredY - e.fy) * turnAlpha;
         e.fz = e.fz + (desiredZ - e.fz) * turnAlpha;
@@ -1215,7 +1520,10 @@ export function simulateBattle(setup: BattleSetup): BattleLog {
         e.fz /= fLen;
 
         // Integrate velocity and position
-        const speedMult = e.hacked ? 0.65 : 1.0;
+        let speedMult = e.hacked ? 0.65 : 1.0;
+        if (isCrippled) {
+          speedMult *= 1 - 0.45 * crippleProgress;
+        }
         const targetSpeed = e.maxSpeed * speedMult;
         e.vx = e.vx * 0.6 + e.fx * targetSpeed * 0.4;
         e.vy = e.vy * 0.6 + e.fy * targetSpeed * 0.4;
@@ -1225,7 +1533,71 @@ export function simulateBattle(setup: BattleSetup): BattleLog {
         e.y += e.vy * SIM_TICK_DT;
         e.z += e.vz * SIM_TICK_DT;
 
-        const q = forwardToQuaternion(e.fx, e.fy, e.fz);
+        // Compute signed lateral angular turn rate for true 3D aerodynamic-style space banking
+        let upX = 0;
+        let upY = 1;
+        let upZ = 0;
+        if (Math.abs(prevFy) > 0.995) {
+          upX = 1;
+          upY = 0;
+          upZ = 0;
+        }
+        let lx = upY * prevFz - upZ * prevFy;
+        let ly = upZ * prevFx - upX * prevFz;
+        let lz = upX * prevFy - upY * prevFx;
+        const lLen = Math.hypot(lx, ly, lz);
+        if (lLen > 1e-6) {
+          lx /= lLen;
+          ly /= lLen;
+          lz /= lLen;
+        }
+        const latDelta = (e.fx - prevFx) * lx + (e.fy - prevFy) * ly + (e.fz - prevFz) * lz;
+        const latRate = latDelta / SIM_TICK_DT;
+
+        if (isCrippled) {
+          // Dramatic slow hull roll list for dying Cruisers / Battleships / Dreadnaughts / Factories
+          const maxListDeg =
+            e.meta.hullId === 'dreadnaught'
+              ? 42
+              : e.meta.hullId === 'battleship'
+                ? 46
+                : 52;
+          const maxListRad = (maxListDeg * Math.PI) / 180;
+          const shudder = Math.sin(currentTime * 6.0 + e.orbitPhase) * 0.045;
+          const targetRoll = e.listSign * maxListRad * (0.25 + 0.75 * crippleProgress) + shudder;
+          e.rollRad += (targetRoll - e.rollRad) * 0.24;
+        } else if (e.evasiveRollTimer > 0 && isAgile) {
+          // Active evasive barrel-roll (Strikers: 360° smooth roll; Drones: snappy ±58° bank jink)
+          e.evasiveRollElapsed += SIM_TICK_DT;
+          e.evasiveRollTimer = Math.max(0, e.evasiveRollTimer - SIM_TICK_DT);
+          const uRoll = clamp(e.evasiveRollElapsed / Math.max(0.2, e.evasiveRollDuration), 0, 1);
+          if (e.meta.isDrone) {
+            e.rollRad = e.evasiveRollDir * Math.sin(uRoll * Math.PI) * 1.0123;
+          } else {
+            e.rollRad = e.evasiveRollDir * uRoll * Math.PI * 2;
+            if (e.evasiveRollTimer <= 0) {
+              // Wrap seamlessly back to 0 so post-roll smoothing never unwinds backward
+              e.rollRad = 0;
+            }
+          }
+        } else if (isAgile) {
+          // Fighters & drones visibly bank up to ±58° (1.0123 rad) into turns
+          const targetRoll = clamp(-latRate * 1.65, -1.0123, 1.0123);
+          e.rollRad += (targetRoll - e.rollRad) * 0.44;
+        } else if (isGunship) {
+          // Gunships bank dynamically up to ±44° (0.768 rad)
+          const targetRoll = clamp(-latRate * 1.4, -0.768, 0.768);
+          e.rollRad += (targetRoll - e.rollRad) * 0.36;
+        } else if (e.meta.hullId === 'cruiser' || e.meta.hullId === 'artillery') {
+          const targetRoll = clamp(-latRate * 0.9, -0.244, 0.244);
+          e.rollRad += (targetRoll - e.rollRad) * 0.22;
+        } else {
+          // Healthy capitals roll subtly (±8°) as they swing broadsides
+          const targetRoll = clamp(-latRate * 0.65, -0.14, 0.14);
+          e.rollRad += (targetRoll - e.rollRad) * 0.18;
+        }
+
+        const q = forwardToQuaternion(e.fx, e.fy, e.fz, e.rollRad);
         e.qx = q.x;
         e.qy = q.y;
         e.qz = q.z;

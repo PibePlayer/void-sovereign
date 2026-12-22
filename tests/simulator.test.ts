@@ -446,4 +446,125 @@ describe('simulateBattle — determinism, invariants, pacing, and hard counters'
     expect(log.snapshots.length).toBeGreaterThanOrEqual(2);
     expect(log.summary.defender.survivingShips).toBe(1);
   });
+
+  it('staggers FTL warp-in waves by hull class (0.15..2.6s) with distinct warp_in events and forward vectors', () => {
+    const log = simulateBattle(SKIRMISH_PRESETS[0].setup); // Vaelori vs Klyx (strikers, gunships, cruisers, battleships, factories, dreadnaughts)
+
+    const nonDrones = log.entities.filter((e) => !e.isDrone);
+    const vanguard = nonDrones.filter((e) => e.hullId === 'striker' || e.hullId === 'gunship');
+    const lineShips = nonDrones.filter((e) => e.hullId === 'cruiser' || e.hullId === 'artillery');
+    const capitals = nonDrones.filter(
+      (e) => e.hullId === 'battleship' || e.hullId === 'factory' || e.hullId === 'dreadnaught',
+    );
+
+    expect(vanguard.length).toBeGreaterThan(0);
+    expect(lineShips.length).toBeGreaterThan(0);
+    expect(capitals.length).toBeGreaterThan(0);
+
+    for (const s of vanguard) {
+      expect(s.spawnTime).toBeGreaterThanOrEqual(0.15);
+      expect(s.spawnTime).toBeLessThanOrEqual(0.95);
+    }
+    for (const s of lineShips) {
+      expect(s.spawnTime).toBeGreaterThanOrEqual(0.8);
+      expect(s.spawnTime).toBeLessThanOrEqual(1.65);
+    }
+    for (const s of capitals) {
+      expect(s.spawnTime).toBeGreaterThanOrEqual(1.4);
+      expect(s.spawnTime).toBeLessThanOrEqual(2.65);
+    }
+
+    const warpEvents = log.events.filter((e) => e.type === 'warp_in');
+    expect(warpEvents.length).toBeGreaterThanOrEqual(10);
+    const uniqueWarpTimes = new Set(warpEvents.map((e) => e.time));
+    expect(uniqueWarpTimes.size).toBeGreaterThanOrEqual(5);
+
+    for (const ev of warpEvents) {
+      expect(ev.time).toBeGreaterThanOrEqual(0.15);
+      expect(ev.time).toBeLessThanOrEqual(2.8);
+      expect(ev.targetPosition).toBeDefined();
+      // Attacker forward vector points +X; defender points -X
+      if (ev.side === 'attacker') {
+        expect(ev.targetPosition![0]).toBeGreaterThan(ev.position[0]);
+      } else {
+        expect(ev.targetPosition![0]).toBeLessThan(ev.position[0]);
+      }
+    }
+  });
+
+  it('computes true 3D banking & roll quaternions for fighters/drones, crippled capital listing, and vertical 3D attack passes', () => {
+    const log = simulateBattle(SKIRMISH_PRESETS[0].setup);
+
+    // Helper: compute roll angle (radians) from unit quaternion (local +Z forward, +Y up)
+    const extractRollDeg = (qx: number, qy: number, qz: number, qw: number): number => {
+      // Local forward = q * (0,0,1)
+      const fx = 2 * (qx * qz + qw * qy);
+      const fy = 2 * (qy * qz - qw * qx);
+      const fz = 1 - 2 * (qx * qx + qy * qy);
+      // Local up = q * (0,1,0)
+      const ux = 2 * (qx * qy - qw * qz);
+      const uy = 1 - 2 * (qx * qx + qz * qz);
+      const uz = 2 * (qy * qz + qw * qx);
+      // Zero-roll right = normalize(worldUp x forward)
+      let rx = fz;
+      let ry = 0;
+      let rz = -fx;
+      const rLen = Math.hypot(rx, ry, rz);
+      if (rLen < 1e-4) return 0;
+      rx /= rLen;
+      rz /= rLen;
+      // Zero-roll up = forward x right
+      const zux = fy * rz - fz * ry;
+      const zuy = fz * rx - fx * rz;
+      const zuz = fx * ry - fy * rx;
+      const sinR = -(ux * rx + uy * ry + uz * rz);
+      const cosR = ux * zux + uy * zuy + uz * zuz;
+      return Math.abs((Math.atan2(sinR, cosR) * 180) / Math.PI);
+    };
+
+    let maxStrikerRollDeg = 0;
+    let maxGunshipRollDeg = 0;
+    let maxCrippledCapitalRollDeg = 0;
+    let minAgileY = Infinity;
+    let maxAgileY = -Infinity;
+
+    for (const snap of log.snapshots) {
+      for (let i = 0; i < snap.entities.length; i++) {
+        const f = snap.entities[i];
+        if (!f.alive) continue;
+        const m = log.entities[i];
+        const rollDeg = extractRollDeg(f.qx, f.qy, f.qz, f.qw);
+
+        if (!m.isDrone && m.hullId === 'striker') {
+          if (rollDeg > maxStrikerRollDeg) maxStrikerRollDeg = rollDeg;
+          if (f.y < minAgileY) minAgileY = f.y;
+          if (f.y > maxAgileY) maxAgileY = f.y;
+        } else if (!m.isDrone && m.hullId === 'gunship') {
+          if (rollDeg > maxGunshipRollDeg) maxGunshipRollDeg = rollDeg;
+        } else if (m.isDrone) {
+          if (f.y < minAgileY) minAgileY = f.y;
+          if (f.y > maxAgileY) maxAgileY = f.y;
+        } else if (
+          m.hullId === 'cruiser' ||
+          m.hullId === 'battleship' ||
+          m.hullId === 'dreadnaught' ||
+          m.hullId === 'factory'
+        ) {
+          if (f.hp / Math.max(1, m.maxHp) < 0.22 && rollDeg > maxCrippledCapitalRollDeg) {
+            maxCrippledCapitalRollDeg = rollDeg;
+          }
+        }
+      }
+    }
+
+    // Fighters & gunships must visibly bank/roll in 3D space (not flat zero-roll)
+    expect(maxStrikerRollDeg).toBeGreaterThanOrEqual(25);
+    expect(maxGunshipRollDeg).toBeGreaterThanOrEqual(12);
+
+    // Dying/crippled capitals (<22% HP) must exhibit dramatic hull listing
+    expect(maxCrippledCapitalRollDeg).toBeGreaterThanOrEqual(12);
+
+    // Strikers & drones must weave across a dramatic 3D vertical envelope (span >= 65 units)
+    expect(maxAgileY - minAgileY).toBeGreaterThanOrEqual(65);
+  });
 });

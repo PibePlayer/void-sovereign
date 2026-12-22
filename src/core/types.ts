@@ -365,7 +365,13 @@ export type CameraShotType =
   | 'hero_dreadnaught'
   | 'dogfight_chase'
   | 'slowmo_kill'
-  | 'aftermath_orbit';
+  | 'aftermath_orbit'
+  | 'warp_arrival'
+  | 'bow_flyby'
+  | 'over_shoulder'
+  | 'whip_pan'
+  | 'swarm_dive'
+  | 'capital_broadside';
 
 export interface CameraShot {
   id: string;
@@ -377,7 +383,15 @@ export interface CameraShot {
   secondaryEntityId?: string;
   anchorPos?: [number, number, number];
   offset: [number, number, number];
+  endOffset?: [number, number, number];
   fov: number;
+  endFov?: number;
+  rollDeg?: number;
+  endRollDeg?: number;
+  shakeIntensity?: number;
+  lookOffset?: [number, number, number];
+  whipToEntityId?: string;
+  whipTime?: number;
   slowMoFactor: number;
   caption: string;
 }
