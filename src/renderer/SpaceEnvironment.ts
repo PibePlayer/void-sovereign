@@ -308,6 +308,70 @@ function createSpaceDustSpriteTexture(): THREE.CanvasTexture {
   return tex;
 }
 
+/**
+ * Generates an ultra-soft 256x256 multi-octave turbulent nebula wisp texture
+ * for peripheral 3D aerial-perspective haze sprites (strictly zero alpha before edges).
+ */
+function createNebulaWispTexture(seed: number): THREE.Texture {
+  const size = 256;
+  const noise = new Noise3D(seed ^ 0x7f4a7c15);
+  const data = new Uint8Array(size * size * 4);
+  const half = (size - 1) * 0.5;
+
+  for (let y = 0; y < size; y++) {
+    const dy = (y - half) / half;
+    for (let x = 0; x < size; x++) {
+      const dx = (x - half) / half;
+      const r = Math.hypot(dx, dy);
+      const idx = (y * size + x) * 4;
+      if (r >= 0.96) {
+        data[idx] = 0;
+        data[idx + 1] = 0;
+        data[idx + 2] = 0;
+        data[idx + 3] = 0;
+        continue;
+      }
+
+      // Domain-warped organic interstellar dust wisp
+      const wx = dx * 2.2 + (noise.fbm(dx * 2.1 + 3.4, dy * 2.1 - 1.7, 0.5, 3) - 0.5) * 1.1;
+      const wy = dy * 2.6 + (noise.fbm(dx * 2.1 - 4.1, dy * 2.1 + 2.8, 1.3, 3) - 0.5) * 1.1;
+      const fbm = noise.fbm(wx, wy, 0.8, 4);
+      const ridge = noise.ridged(wx * 1.35 + 2.2, wy * 1.35 - 1.1, 2.1, 3);
+      const radial = Math.pow(smoothstep(0.94, 0.08, r), 1.65);
+      const density = clamp01((fbm * 0.68 + ridge * 0.32 - 0.16) * 1.45) * radial;
+
+      const shade = Math.round(190 + 65 * clamp01(ridge));
+      data[idx] = shade;
+      data[idx + 1] = Math.min(255, shade + 6);
+      data[idx + 2] = 255;
+      data[idx + 3] = Math.round(density * 255);
+    }
+  }
+
+  if (typeof document !== 'undefined') {
+    const canvas = document.createElement('canvas');
+    canvas.width = size;
+    canvas.height = size;
+    const ctx = canvas.getContext('2d');
+    if (ctx) {
+      const img = ctx.createImageData(size, size);
+      img.data.set(data);
+      ctx.putImageData(img, 0, 0);
+      const tex = new THREE.CanvasTexture(canvas);
+      tex.colorSpace = THREE.SRGBColorSpace;
+      tex.minFilter = THREE.LinearMipmapLinearFilter;
+      tex.magFilter = THREE.LinearFilter;
+      tex.needsUpdate = true;
+      return tex;
+    }
+  }
+
+  const tex = new THREE.DataTexture(data, size, size, THREE.RGBAFormat);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.needsUpdate = true;
+  return tex;
+}
+
 /** Intense tight stellar core + subtle diffraction starburst spikes */
 function createSunCoreTexture(): THREE.CanvasTexture {
   const size = 256;
@@ -1174,12 +1238,25 @@ interface IrisGhostEntry {
   baseOpacity: number;
 }
 
+interface NebulaWispEntry {
+  sprite: THREE.Sprite;
+  baseY: number;
+  baseOpacity: number;
+  driftPhase: number;
+  driftAmp: number;
+  driftFreq: number;
+  baseRot: number;
+  rotSpeed: number;
+}
+
 export class SpaceEnvironment {
   public readonly group = new THREE.Group();
   private readonly disposables: Array<{ dispose: () => void }> = [];
   private planetMesh: THREE.Mesh | null = null;
   private cloudMesh: THREE.Mesh | null = null;
   private dustPoints: THREE.Points | null = null;
+  private wispGroup: THREE.Group | null = null;
+  private nebulaWisps: NebulaWispEntry[] = [];
   private envRenderTarget: THREE.WebGLRenderTarget | null = null;
   private attachedScene: THREE.Scene | null = null;
 
@@ -1219,6 +1296,8 @@ export class SpaceEnvironment {
     this.attachedScene = scene;
 
     const rng = new Mulberry32(setup.nebulaSeed ^ setup.seed);
+    const paletteRng = new Mulberry32(setup.nebulaSeed ^ 0x9e3779b9);
+    const activePalette = paletteRng.pick(NEBULA_PALETTES);
 
     // 1. Seeded Deep-Space Volumetric Nebula Skybox (1024x512 seamless equirectangular)
     const skyTex = createNebulaSkyboxTexture(setup.nebulaSeed, quality);
@@ -1269,6 +1348,9 @@ export class SpaceEnvironment {
     this.dustPoints = this.createSpaceDustLayer(rng, dustCount, dustSprite);
     this.group.add(this.dustPoints);
 
+    // 3b. Subtle 3D Volumetric Deep-Space Dust Wisps in arena periphery for sweeping aerial perspective
+    this.buildVolumetricNebulaWisps(rng, setup.nebulaSeed, activePalette, quality);
+
     // 4. Orbital Planet Position + Key Star Positioned Behind/Beside Planet's Sunlit Edge
     const planetSide = rng.chance(0.5) ? 1 : -1;
     this.planetRadius = rng.range(172, 214);
@@ -1288,13 +1370,15 @@ export class SpaceEnvironment {
       )
       .normalize();
 
-    // 5. High-Contrast Filmic Lighting Rig (strong warm key star + subtle cool planet bounce + low ambient)
-    const keyLight = new THREE.DirectionalLight(0xfff1dc, 3.65);
+    // 5. High-Contrast Filmic Lighting Rig calibrated for dynamic explosion PointLights
+    // Crisp directional warm-white key star so sunlit hull armor gleams while shadow sides stay dramatic
+    const keyLight = new THREE.DirectionalLight(0xfff3df, 2.85);
     keyLight.position.copy(this.sunDir).multiplyScalar(950);
     this.group.add(keyLight);
 
-    // Subtle cool-blue planet/nebula rim bounce on opposite flank so dark hull silhouettes still read crisply
-    const rimLight = new THREE.DirectionalLight(0x5ea6f8, 0.48);
+    // Refined cool planetary bounce fill on opposite flank so dark hull silhouettes still read crisply
+    // while preserving deep shadow pockets that catch fiery orange/cyan bounce from nearby explosions
+    const rimLight = new THREE.DirectionalLight(0x5da4f5, 0.38);
     rimLight.position.set(
       -this.sunDir.x * 680 + planetSide * 180,
       -260,
@@ -1302,8 +1386,8 @@ export class SpaceEnvironment {
     );
     this.group.add(rimLight);
 
-    // Low hemisphere ambient so the dark side of ships & planet retains dramatic deep contrast
-    const hemiLight = new THREE.HemisphereLight(0x7ab4ed, 0x090f1c, 0.24);
+    // Disciplined hemisphere ambient (~0.19) so shadowed armor flanks pop under dynamic combat PointLights
+    const hemiLight = new THREE.HemisphereLight(0x6da6e6, 0x060a14, 0.19);
     this.group.add(hemiLight);
 
     // 6. J.J. Abrams / Galactic Reign Sun + Anamorphic Horizontal Lens Flare Rig
@@ -1447,7 +1531,7 @@ export class SpaceEnvironment {
         new THREE.SphereGeometry(20, 20, 14),
         new THREE.MeshBasicMaterial({
           map: skyTex,
-          color: new THREE.Color('#7a8ca6'),
+          color: new THREE.Color('#5a6d87'),
           side: THREE.BackSide,
         }),
       );
@@ -1673,6 +1757,93 @@ export class SpaceEnvironment {
   }
 
   /**
+   * Builds subtle 3D volumetric deep-space dust wisps (ultra-soft low-opacity drifting
+   * nebula haze sprites far in the arena periphery) for cinematic aerial perspective
+   * and 3D parallax cueing during sweeping camera pans.
+   */
+  private buildVolumetricNebulaWisps(
+    rng: Mulberry32,
+    nebulaSeed: number,
+    palette: NebulaPalette,
+    quality: GraphicsQuality,
+  ): void {
+    const wispTexA = createNebulaWispTexture(nebulaSeed ^ 0x1a2b3c4d);
+    const wispTexB = createNebulaWispTexture(nebulaSeed ^ 0x5e6f7a8b);
+    this.disposables.push(wispTexA, wispTexB);
+
+    const wispGroup = new THREE.Group();
+    wispGroup.name = 'space_nebula_wisps';
+    const wispCount = quality === 'low' ? 12 : quality === 'medium' ? 20 : 28;
+
+    const coolCol = new THREE.Color(
+      palette.cloudCool[0] / 255,
+      palette.cloudCool[1] / 255,
+      palette.cloudCool[2] / 255,
+    ).lerp(new THREE.Color('#6db4f0'), 0.28);
+    const warmCol = new THREE.Color(
+      palette.cloudWarm[0] / 255,
+      palette.cloudWarm[1] / 255,
+      palette.cloudWarm[2] / 255,
+    ).lerp(new THREE.Color('#d8a060'), 0.22);
+    const highCol = new THREE.Color(
+      palette.dustHighlight[0] / 255,
+      palette.dustHighlight[1] / 255,
+      palette.dustHighlight[2] / 255,
+    );
+
+    this.nebulaWisps = [];
+    for (let i = 0; i < wispCount; i++) {
+      // Place wisps in a wide peripheral shell around the battle arena (380..820 units out)
+      // leaving the combat core crystal clear while creating lush parallax on sweeping pans
+      const angle = (i / wispCount) * Math.PI * 2 + rng.range(-0.22, 0.22);
+      const radius = rng.range(380, 820);
+      const elev = rng.range(-230, 230);
+      const x = Math.cos(angle) * radius;
+      const y = elev;
+      const z = Math.sin(angle) * radius;
+
+      const tint =
+        i % 3 === 0 ? coolCol : i % 3 === 1 ? highCol : warmCol;
+      const baseOpacity = rng.range(0.026, 0.058);
+      const baseRot = rng.range(0, Math.PI * 2);
+
+      const mat = new THREE.SpriteMaterial({
+        map: i % 2 === 0 ? wispTexA : wispTexB,
+        color: tint,
+        transparent: true,
+        opacity: baseOpacity,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+        fog: false,
+        rotation: baseRot,
+      });
+
+      const sprite = new THREE.Sprite(mat);
+      const width = rng.range(240, 480);
+      const height = width * rng.range(0.55, 0.92);
+      sprite.position.set(x, y, z);
+      sprite.scale.set(width, height, 1);
+      sprite.renderOrder = -2;
+      wispGroup.add(sprite);
+      this.disposables.push(mat);
+
+      this.nebulaWisps.push({
+        sprite,
+        baseY: y,
+        baseOpacity,
+        driftPhase: rng.range(0, Math.PI * 2),
+        driftAmp: rng.range(4.0, 12.0),
+        driftFreq: rng.range(0.04, 0.095),
+        baseRot,
+        rotSpeed: rng.range(-0.008, 0.008),
+      });
+    }
+
+    this.wispGroup = wispGroup;
+    this.group.add(wispGroup);
+  }
+
+  /**
    * Advances planet rotation, cloud drift, space dust motion, and subtle sun anamorphic lens flare modulation.
    * Accepts an optional `camera` (Wave B hook) for angle-aware anamorphic streak intensity & optical iris ghost tracking.
    */
@@ -1686,6 +1857,16 @@ export class SpaceEnvironment {
     if (this.dustPoints) {
       this.dustPoints.rotation.y = timeSec * 0.004;
       this.dustPoints.position.y = Math.sin(timeSec * 0.12) * 2.5;
+    }
+    if (this.wispGroup) {
+      this.wispGroup.rotation.y = timeSec * 0.0018;
+      for (let i = 0; i < this.nebulaWisps.length; i++) {
+        const w = this.nebulaWisps[i];
+        w.sprite.position.y = w.baseY + Math.sin(timeSec * w.driftFreq + w.driftPhase) * w.driftAmp;
+        const mat = w.sprite.material as THREE.SpriteMaterial;
+        mat.rotation = w.baseRot + timeSec * w.rotSpeed;
+        mat.opacity = w.baseOpacity * (0.88 + 0.12 * Math.sin(timeSec * 0.18 + w.driftPhase));
+      }
     }
 
     const shimmer = 0.92 + 0.08 * Math.sin(timeSec * 2.4) + 0.04 * Math.sin(timeSec * 6.1);
@@ -1754,6 +1935,8 @@ export class SpaceEnvironment {
     this.planetMesh = null;
     this.cloudMesh = null;
     this.dustPoints = null;
+    this.wispGroup = null;
+    this.nebulaWisps = [];
     this.sunCoreSprite = null;
     this.anamorphicStreakSprite = null;
     this.irisGhosts = [];

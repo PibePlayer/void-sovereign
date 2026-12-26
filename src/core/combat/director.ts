@@ -58,9 +58,80 @@ function isEntityAliveDuring(
   endTime: number,
 ): boolean {
   if (!meta) return false;
-  const spawned = meta.spawnTime <= startTime + 0.05;
+  const spawned = meta.spawnTime <= startTime + 1e-6;
   const notDeadBeforeEnd = meta.deathTime === null || meta.deathTime >= endTime - 0.05;
   return spawned && notDeadBeforeEnd;
+}
+
+/**
+ * Returns true if the entity is cloaked on any snapshot covering [startTime, endTime]
+ * (including the snapshot immediately at or preceding startTime).
+ */
+function isEntityCloakedDuring(
+  log: BattleLog,
+  entityIndex: number,
+  startTime: number,
+  endTime: number,
+): boolean {
+  const snapshots = log.snapshots;
+  if (snapshots.length === 0) return false;
+
+  // Binary search for first snapshot with time >= startTime
+  let lo = 0;
+  let hi = snapshots.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (snapshots[mid].time < startTime - 1e-6) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+
+  // If startTime falls strictly between snapshots[lo - 1] and snapshots[lo], check lo - 1 too
+  let startIdx = lo;
+  if (startIdx > 0 && snapshots[startIdx].time > startTime + 1e-6) {
+    startIdx = startIdx - 1;
+  }
+
+  let checkedAny = false;
+  for (let i = startIdx; i < snapshots.length; i++) {
+    const snap = snapshots[i];
+    if (snap.time > endTime + 1e-6 && checkedAny) {
+      break;
+    }
+    checkedAny = true;
+    const frame = snap.entities[entityIndex];
+    if (frame && frame.cloaked) {
+      return true;
+    }
+    if (snap.time >= endTime - 1e-6) {
+      break;
+    }
+  }
+  return false;
+}
+
+/**
+ * Clamps lookOffset magnitude to <= maxRatio of the closest camera distance so
+ * narrow telephoto FOVs never push the focus ship off-screen.
+ */
+function clampLookOffset(
+  lookOffset: [number, number, number],
+  offset: [number, number, number],
+  endOffset?: [number, number, number],
+  maxRatio = 0.24,
+): [number, number, number] {
+  const startDist = Math.hypot(offset[0], offset[1], offset[2]);
+  const endDist = endOffset ? Math.hypot(endOffset[0], endOffset[1], endOffset[2]) : startDist;
+  const minDist = Math.min(startDist, endDist);
+  const maxMag = Math.max(0.5, minDist * maxRatio);
+  const curMag = Math.hypot(lookOffset[0], lookOffset[1], lookOffset[2]);
+  if (curMag <= maxMag || curMag < 1e-6) {
+    return lookOffset;
+  }
+  const s = maxMag / curMag;
+  return [round2(lookOffset[0] * s), round2(lookOffset[1] * s), round2(lookOffset[2] * s)];
 }
 
 function findAliveEntities(
@@ -83,6 +154,7 @@ function findEntitiesAliveAcross(
   log: BattleLog,
   startTime: number,
   endTime: number,
+  excludeCloaked = true,
 ): { meta: BattleEntityMeta; frame: EntityFrameState }[] {
   const midTime = (startTime + endTime) * 0.5;
   const snap = findSnapshotAt(log.snapshots, midTime);
@@ -93,9 +165,9 @@ function findEntitiesAliveAcross(
   for (let i = 0; i < len; i++) {
     const meta = log.entities[i];
     const frame = snap.entities[i];
-    if (frame.alive && isEntityAliveDuring(meta, startTime, endTime)) {
-      result.push({ meta, frame });
-    }
+    if (!frame.alive || !isEntityAliveDuring(meta, startTime, endTime)) continue;
+    if (excludeCloaked && isEntityCloakedDuring(log, i, startTime, endTime)) continue;
+    result.push({ meta, frame });
   }
   return result;
 }
@@ -149,8 +221,21 @@ function computeClusterCenter(
   endTime: number,
   windowEvents: BattleEvent[],
   metaMap: Map<string, BattleEntityMeta>,
+  entityIndexMap: Map<string, number>,
 ): { pos: [number, number, number]; focusEntityId?: string; secondaryEntityId?: string } {
   const midTime = (startTime + endTime) * 0.5;
+  const isVis = (id: string | undefined): boolean => {
+    if (!id) return false;
+    const m = metaMap.get(id);
+    const idx = entityIndexMap.get(id);
+    return (
+      !!m &&
+      idx !== undefined &&
+      isEntityAliveDuring(m, startTime, endTime) &&
+      !isEntityCloakedDuring(log, idx, startTime, endTime)
+    );
+  };
+
   const combatEvents = windowEvents.filter(
     (e) =>
       e.type === 'flak_burst' ||
@@ -179,14 +264,8 @@ function computeClusterCenter(
         bestEv = a;
       }
     }
-    const actorAlive =
-      bestEv.actorId && isEntityAliveDuring(metaMap.get(bestEv.actorId), startTime, endTime)
-        ? bestEv.actorId
-        : undefined;
-    const targetAlive =
-      bestEv.targetId && isEntityAliveDuring(metaMap.get(bestEv.targetId), startTime, endTime)
-        ? bestEv.targetId
-        : undefined;
+    const actorAlive = isVis(bestEv.actorId) ? bestEv.actorId : undefined;
+    const targetAlive = isVis(bestEv.targetId) ? bestEv.targetId : undefined;
     return {
       pos: [round2(bestEv.position[0]), round2(bestEv.position[1]), round2(bestEv.position[2])],
       focusEntityId: actorAlive ?? targetAlive,
@@ -194,7 +273,7 @@ function computeClusterCenter(
     };
   }
 
-  const alive = findEntitiesAliveAcross(log, startTime, endTime);
+  const alive = findEntitiesAliveAcross(log, startTime, endTime, true);
   if (alive.length === 0) {
     const snap = findSnapshotAt(log.snapshots, midTime);
     const snapAlive = findAliveEntities(log, snap);
@@ -235,7 +314,9 @@ function pickHeroCapital(
   preferredSide?: 'attacker' | 'defender',
   firingIds?: Set<string>,
 ): { meta: BattleEntityMeta; frame: EntityFrameState } | null {
-  const alive = findEntitiesAliveAcross(log, startTime, endTime).filter((item) => !item.meta.isDrone);
+  const alive = findEntitiesAliveAcross(log, startTime, endTime, true).filter(
+    (item) => !item.meta.isDrone,
+  );
   if (alive.length === 0) return null;
 
   let best = alive[0];
@@ -266,7 +347,9 @@ function pickOverShoulderActor(
   lastFocusId: string | undefined,
   firingIds?: Set<string>,
 ): { meta: BattleEntityMeta; frame: EntityFrameState } | null {
-  const alive = findEntitiesAliveAcross(log, startTime, endTime).filter((item) => !item.meta.isDrone);
+  const alive = findEntitiesAliveAcross(log, startTime, endTime, true).filter(
+    (item) => !item.meta.isDrone,
+  );
   if (alive.length === 0) return null;
 
   const preferred = alive.filter(
@@ -303,7 +386,7 @@ function pickDogfightActor(
   endTime: number,
   lastFocusId: string | undefined,
 ): { meta: BattleEntityMeta; frame: EntityFrameState } | null {
-  const alive = findEntitiesAliveAcross(log, startTime, endTime);
+  const alive = findEntitiesAliveAcross(log, startTime, endTime, true);
   if (alive.length === 0) return null;
 
   const agile = alive.filter(
@@ -338,7 +421,7 @@ function pickSwarmActor(
   endTime: number,
   carrierId?: string,
 ): { meta: BattleEntityMeta; frame: EntityFrameState; swarmCenter: [number, number, number] } | null {
-  const alive = findEntitiesAliveAcross(log, startTime, endTime);
+  const alive = findEntitiesAliveAcross(log, startTime, endTime, true);
   const drones = alive.filter((item) => item.meta.isDrone);
   if (drones.length > 0) {
     let sx = 0;
@@ -372,7 +455,7 @@ function pickSwarmActor(
     };
   }
 
-  // Fallback to live carrier factory if drones haven't survived the full window
+  // Fallback to live non-cloaked carrier factory if drones haven't survived the full window
   if (carrierId) {
     const carrier = alive.find((item) => item.meta.id === carrierId);
     if (carrier) {
@@ -412,9 +495,13 @@ function pickWhipPanPair(
   for (const ev of fireEvents) {
     const shooter = metaMap.get(ev.actorId!);
     const target = metaMap.get(ev.targetId!);
-    if (!shooter || !target) continue;
+    const shooterIdx = entityIndexMap.get(ev.actorId!);
+    const targetIdx = entityIndexMap.get(ev.targetId!);
+    if (!shooter || !target || shooterIdx === undefined || targetIdx === undefined) continue;
     if (!isEntityAliveDuring(shooter, startTime, endTime)) continue;
     if (!isEntityAliveDuring(target, startTime, endTime)) continue;
+    if (isEntityCloakedDuring(log, shooterIdx, startTime, endTime)) continue;
+    if (isEntityCloakedDuring(log, targetIdx, startTime, endTime)) continue;
 
     let score = 0;
     if (HEAVY_WHIP_WEAPONS.has(ev.weaponId!)) score += 200;
@@ -448,8 +535,8 @@ function pickWhipPanPair(
     }
   }
 
-  // Fallback: pick any alive heavy-weapon ship locked onto an alive target
-  const alive = findEntitiesAliveAcross(log, startTime, endTime).filter(
+  // Fallback: pick any alive, non-cloaked heavy-weapon ship locked onto an alive, non-cloaked target
+  const alive = findEntitiesAliveAcross(log, startTime, endTime, true).filter(
     (item) => !item.meta.isDrone && item.frame.targetId,
   );
   let bestFallback: {
@@ -462,7 +549,10 @@ function pickWhipPanPair(
 
   for (const item of alive) {
     const tgtMeta = metaMap.get(item.frame.targetId!);
-    if (!tgtMeta || !isEntityAliveDuring(tgtMeta, startTime, endTime)) continue;
+    const tgtIdx = entityIndexMap.get(item.frame.targetId!);
+    if (!tgtMeta || tgtIdx === undefined) continue;
+    if (!isEntityAliveDuring(tgtMeta, startTime, endTime)) continue;
+    if (isEntityCloakedDuring(log, tgtIdx, startTime, endTime)) continue;
     const tgtFrame = getEntityFrameAt(log, entityIndexMap, tgtMeta.id, midTime);
     if (!tgtFrame) continue;
     let score = item.meta.cost + tgtMeta.cost * 0.5;
@@ -491,12 +581,19 @@ function pickWhipPanPair(
   return null;
 }
 
-function pickWinningFlagship(log: BattleLog): {
+function pickWinningFlagship(
+  log: BattleLog,
+  startTime = 0,
+): {
   meta: BattleEntityMeta;
   frame: EntityFrameState;
 } | null {
   const finalSnap = log.snapshots[log.snapshots.length - 1] ?? null;
-  const alive = findAliveEntities(log, finalSnap);
+  const alive = findAliveEntities(log, finalSnap).filter(
+    (a) =>
+      a.meta.spawnTime <= startTime + 1e-6 &&
+      !isEntityCloakedDuring(log, a.frame.entityIndex, startTime, log.duration),
+  );
   if (alive.length === 0) return null;
 
   const nonDrones = alive.filter((a) => !a.meta.isDrone);
@@ -661,7 +758,7 @@ export function generateCameraScript(log: BattleLog): CameraScript {
 
   // Handle ultra-short battles gracefully
   if (duration <= 4.0) {
-    const flagship = pickWinningFlagship(log);
+    const flagship = pickWinningFlagship(log, 0);
     const singleShot: CameraShot = {
       id: nextShotId(),
       startTime: 0,
@@ -678,7 +775,7 @@ export function generateCameraScript(log: BattleLog): CameraScript {
       rollDeg: -5,
       endRollDeg: 2,
       shakeIntensity: 0.14,
-      lookOffset: [48, -14, -36],
+      lookOffset: [22, -6, -24],
       slowMoFactor: 1.0,
       caption: `Salto FTL: Combate sobre ${log.setup.planetName}`,
     };
@@ -720,7 +817,7 @@ export function generateCameraScript(log: BattleLog): CameraScript {
       rollDeg: -5,
       endRollDeg: 2,
       shakeIntensity: 0.14,
-      lookOffset: [48, -14, -36],
+      lookOffset: [22, -6, -24],
       slowMoFactor: 1.0,
       caption: `Salto FTL: ${log.setup.attacker.playerName} irrumpe sobre ${log.setup.planetName}`,
     });
@@ -735,6 +832,14 @@ export function generateCameraScript(log: BattleLog): CameraScript {
     const hero = pickHeroCapital(log, warpEnd, flybyEnd, undefined, 'attacker');
     const heroDir = hero && hero.meta.side === 'defender' ? -1 : 1;
     const heroScale = hero ? clamp(hero.meta.radius / 8.5, 0.85, 1.75) : 1.1;
+    const heroTargetIdx = hero?.frame.targetId ? entityIndexMap.get(hero.frame.targetId) : undefined;
+    const heroSecId =
+      hero?.frame.targetId &&
+      heroTargetIdx !== undefined &&
+      isEntityAliveDuring(metaMap.get(hero.frame.targetId), warpEnd, flybyEnd) &&
+      !isEntityCloakedDuring(log, heroTargetIdx, warpEnd, flybyEnd)
+        ? hero.frame.targetId
+        : undefined;
 
     shots.push({
       id: nextShotId(),
@@ -743,10 +848,7 @@ export function generateCameraScript(log: BattleLog): CameraScript {
       act: 1,
       shotType: 'bow_flyby',
       focusEntityId: hero?.meta.id,
-      secondaryEntityId:
-        hero?.frame.targetId && isEntityAliveDuring(metaMap.get(hero.frame.targetId), warpEnd, flybyEnd)
-          ? hero.frame.targetId
-          : undefined,
+      secondaryEntityId: heroSecId,
       anchorPos: hero ? [hero.frame.x, hero.frame.y, hero.frame.z] : atkArrivalCentroid,
       offset: [round2(24 * heroScale * heroDir), round2(-7 * heroScale), round2(22 * heroScale)],
       endOffset: [round2(-22 * heroScale * heroDir), round2(5 * heroScale), round2(28 * heroScale)],
@@ -755,7 +857,7 @@ export function generateCameraScript(log: BattleLog): CameraScript {
       rollDeg: round2(-4 * heroDir),
       endRollDeg: round2(3 * heroDir),
       shakeIntensity: 0.08,
-      lookOffset: [round2(4 * heroScale * heroDir), round2(2.5 * heroScale), 0],
+      lookOffset: [round2(3.2 * heroScale * heroDir), round2(1.4 * heroScale), 0],
       slowMoFactor: 1.0,
       caption: hero
         ? `Pasada de Proa: ${hero.meta.blueprintName} carga baterías`
@@ -768,6 +870,7 @@ export function generateCameraScript(log: BattleLog): CameraScript {
         const firstLaunch = droneLaunches[0];
         const swarmPick = pickSwarmActor(log, flybyEnd, act1End, firstLaunch.actorId);
         const carrierMeta = firstLaunch.actorId ? metaMap.get(firstLaunch.actorId) : undefined;
+        const carrierIdx = firstLaunch.actorId ? entityIndexMap.get(firstLaunch.actorId) : undefined;
         const swarmDir = swarmPick && swarmPick.meta.side === 'defender' ? -1 : 1;
         const totalDrones =
           log.summary.attacker.dronesLaunched + log.summary.defender.dronesLaunched;
@@ -780,7 +883,10 @@ export function generateCameraScript(log: BattleLog): CameraScript {
           shotType: 'swarm_dive',
           focusEntityId: swarmPick?.meta.id,
           secondaryEntityId:
-            carrierMeta && isEntityAliveDuring(carrierMeta, flybyEnd, act1End)
+            carrierMeta &&
+            carrierIdx !== undefined &&
+            isEntityAliveDuring(carrierMeta, flybyEnd, act1End) &&
+            !isEntityCloakedDuring(log, carrierIdx, flybyEnd, act1End)
               ? carrierMeta.id
               : undefined,
           anchorPos: swarmPick ? swarmPick.swarmCenter : firstLaunch.position,
@@ -791,7 +897,7 @@ export function generateCameraScript(log: BattleLog): CameraScript {
           rollDeg: 8,
           endRollDeg: -10,
           shakeIntensity: 0.24,
-          lookOffset: [round2(8 * swarmDir), 1.5, 0],
+          lookOffset: [round2(4.5 * swarmDir), 1.0, 0],
           slowMoFactor: 1.0,
           caption:
             totalDrones > 0
@@ -803,6 +909,9 @@ export function generateCameraScript(log: BattleLog): CameraScript {
         const oppHero = pickHeroCapital(log, flybyEnd, act1End, hero?.meta.id, 'defender');
         const oppDir = oppHero && oppHero.meta.side === 'defender' ? -1 : 1;
         const oppScale = oppHero ? clamp(oppHero.meta.radius / 8.5, 0.85, 1.75) : 1.1;
+        const oppTargetIdx = oppHero?.frame.targetId
+          ? entityIndexMap.get(oppHero.frame.targetId)
+          : undefined;
 
         shots.push({
           id: nextShotId(),
@@ -813,7 +922,9 @@ export function generateCameraScript(log: BattleLog): CameraScript {
           focusEntityId: oppHero?.meta.id,
           secondaryEntityId:
             oppHero?.frame.targetId &&
-            isEntityAliveDuring(metaMap.get(oppHero.frame.targetId), flybyEnd, act1End)
+            oppTargetIdx !== undefined &&
+            isEntityAliveDuring(metaMap.get(oppHero.frame.targetId), flybyEnd, act1End) &&
+            !isEntityCloakedDuring(log, oppTargetIdx, flybyEnd, act1End)
               ? oppHero.frame.targetId
               : undefined,
           anchorPos: oppHero
@@ -826,7 +937,7 @@ export function generateCameraScript(log: BattleLog): CameraScript {
           rollDeg: round2(3 * oppDir),
           endRollDeg: round2(-2 * oppDir),
           shakeIntensity: 0.16,
-          lookOffset: [round2(7 * oppScale * oppDir), round2(2 * oppScale), 0],
+          lookOffset: [round2(5.2 * oppScale * oppDir), round2(1.5 * oppScale), 0],
           slowMoFactor: 1.0,
           caption: oppHero
             ? `Andanada Inicial: ${oppHero.meta.blueprintName} apunta baterías principales`
@@ -849,42 +960,53 @@ export function generateCameraScript(log: BattleLog): CameraScript {
       rollDeg: -5,
       endRollDeg: 2,
       shakeIntensity: 0.14,
-      lookOffset: [48, -14, -36],
+      lookOffset: [22, -6, -24],
       slowMoFactor: 1.0,
       caption: `Salto FTL sobre ${log.setup.planetName}`,
     });
   }
 
   // =========================================================================
-  // ACT 2: Peak Action (2.8..5.4s Energetic Cuts + 0.30-0.35x Slow-Mo Hero Kills)
+  // ACT 2: Peak Action (2.8..5.4s Energetic Cuts + 0.30x Slow-Mo Hull Fracture Kills)
   // =========================================================================
   const capKillEvents = log.events.filter(
-    (e) => e.type === 'capital_destroyed' && e.time >= act1End - 0.5 && e.time <= duration - 1.8,
+    (e) => e.type === 'capital_destroyed' && e.time >= act1End + 0.25 && e.time <= duration - 2.2,
   );
 
-  // Reserve non-overlapping 2.6..3.2s slowmo_kill windows around each capital_destroyed event
+  // Reserve non-overlapping slowmo_kill windows starting BEFORE deathTime (deathTime - 0.65)
+  // and extending THROUGH rigid-body fracture (deathTime + 3.2)
   const slowMoWindows: ReservedWindow[] = [];
-  const maxSlowMoEnd = round2(duration - 1.2);
+  const maxSlowMoEnd = round2(Math.max(act1End + 1.0, duration - 0.6));
 
   for (const ev of capKillEvents) {
-    let wStart = round2(clamp(ev.time - 1.1, act1End, maxSlowMoEnd - 1.2));
-    let wEnd = round2(clamp(ev.time + 1.8, wStart + 1.2, maxSlowMoEnd));
+    const victimMeta = ev.actorId ? metaMap.get(ev.actorId) : undefined;
+    const minValidStart = victimMeta ? Math.max(act1End, victimMeta.spawnTime) : act1End;
+    let wStart = round2(Math.max(minValidStart, ev.time - 0.65));
+    let wEnd = round2(Math.min(maxSlowMoEnd, ev.time + 3.2));
+
+    if (wStart >= ev.time - 0.05) {
+      continue;
+    }
 
     if (slowMoWindows.length > 0) {
       const prev = slowMoWindows[slowMoWindows.length - 1];
       if (wStart < prev.endTime) {
-        if (ev.time - prev.event.time < 1.2) {
-          prev.endTime = round2(Math.min(maxSlowMoEnd, Math.max(prev.endTime, wEnd)));
+        if (ev.time - prev.event.time < 2.2) {
+          prev.endTime = round2(
+            Math.min(maxSlowMoEnd, Math.min(prev.startTime + 4.4, Math.max(prev.endTime, wEnd))),
+          );
           continue;
         }
-        const mid = round2((prev.event.time + ev.time) * 0.5);
-        prev.endTime = round2(clamp(mid, prev.startTime + 1.0, wEnd - 1.0));
+        const splitTime = round2(
+          clamp(ev.time - 0.65, prev.event.time + 2.05, ev.time - 0.15),
+        );
+        prev.endTime = round2(Math.min(prev.endTime, splitTime));
         wStart = prev.endTime;
-        wEnd = round2(Math.min(maxSlowMoEnd, Math.max(wStart + 1.4, wEnd)));
+        wEnd = round2(Math.min(maxSlowMoEnd, Math.min(wStart + 4.4, ev.time + 3.2)));
       }
     }
 
-    if (wEnd - wStart >= 1.0) {
+    if (wStart < ev.time && wEnd - wStart >= 1.0) {
       slowMoWindows.push({ startTime: wStart, endTime: wEnd, event: ev });
     }
   }
@@ -892,13 +1014,19 @@ export function generateCameraScript(log: BattleLog): CameraScript {
   // Ensure Act 3 starts at or after the final slowmo_kill window
   const lastSlowMoEnd =
     slowMoWindows.length > 0 ? slowMoWindows[slowMoWindows.length - 1].endTime : act1End;
-  const act3Start = round2(
-    lastSlowMoEnd > rawAct3Start ? Math.min(lastSlowMoEnd, duration - 2.0) : rawAct3Start,
-  );
+  const act3Start = round2(lastSlowMoEnd > rawAct3Start ? lastSlowMoEnd : rawAct3Start);
 
   let lastShotType: CameraShotType = shots[shots.length - 1]?.shotType ?? 'warp_arrival';
   let lastFocusId: string | undefined = shots[shots.length - 1]?.focusEntityId;
   let cycleCounter = 0;
+
+  const isVisibleDuring = (entityId: string | undefined, sStart: number, sEnd: number): boolean => {
+    if (!entityId) return false;
+    const meta = metaMap.get(entityId);
+    const idx = entityIndexMap.get(entityId);
+    if (!meta || idx === undefined) return false;
+    return isEntityAliveDuring(meta, sStart, sEnd) && !isEntityCloakedDuring(log, idx, sStart, sEnd);
+  };
 
   const buildAct2Shot = (
     sStart: number,
@@ -913,24 +1041,24 @@ export function generateCameraScript(log: BattleLog): CameraScript {
       }
     }
 
-    const cloakEv = windowEvents.find(
+    // Only frame a cloak_reveal ambush when the shot starts RIGHT AT or AFTER the reveal timestamp
+    const cloakEv = log.events.find(
       (e) =>
         e.type === 'cloak_reveal' &&
-        e.actorId &&
-        isEntityAliveDuring(metaMap.get(e.actorId), sStart, sEnd),
+        e.time >= sStart - 1.0 &&
+        e.time <= sStart + 1e-6 &&
+        isVisibleDuring(e.actorId, sStart, sEnd),
     );
     const hackEv = windowEvents.find(
       (e) =>
         e.type === 'hack_pulse' &&
-        e.actorId &&
-        e.targetId &&
-        isEntityAliveDuring(metaMap.get(e.actorId), sStart, sEnd) &&
-        isEntityAliveDuring(metaMap.get(e.targetId), sStart, sEnd),
+        isVisibleDuring(e.actorId, sStart, sEnd) &&
+        isVisibleDuring(e.targetId, sStart, sEnd),
     );
 
     const sideFlip = rng.chance(0.5) ? 1 : -1;
 
-    // 1. High-priority tactical callout: Cloak Ambush -> visceral dogfight_chase
+    // 1. High-priority tactical callout: Cloak Ambush -> visceral dogfight_chase (post-reveal!)
     if (!forcedType && cloakEv && lastShotType !== 'dogfight_chase') {
       const actor = metaMap.get(cloakEv.actorId!)!;
       const actorDir = actor.side === 'defender' ? -1 : 1;
@@ -942,19 +1070,18 @@ export function generateCameraScript(log: BattleLog): CameraScript {
         act: 2,
         shotType: 'dogfight_chase',
         focusEntityId: actor.id,
-        secondaryEntityId:
-          frame?.targetId && isEntityAliveDuring(metaMap.get(frame.targetId), sStart, sEnd)
-            ? frame.targetId
-            : undefined,
+        secondaryEntityId: isVisibleDuring(frame?.targetId ?? undefined, sStart, sEnd)
+          ? frame!.targetId!
+          : undefined,
         anchorPos: frame ? [frame.x, frame.y, frame.z] : cloakEv.position,
-        offset: [round2(-11 * actorDir), 5, round2(14 * sideFlip)],
-        endOffset: [round2(-8 * actorDir), 2.5, round2(-9 * sideFlip)],
+        offset: [round2(-12 * actorDir), 5, round2(15 * sideFlip)],
+        endOffset: [round2(-10 * actorDir), 3, round2(-12 * sideFlip)],
         fov: 62,
         endFov: 58,
         rollDeg: round2(13 * sideFlip),
         endRollDeg: round2(-11 * sideFlip),
         shakeIntensity: 0.34,
-        lookOffset: [round2(8 * actorDir), 0, 0],
+        lookOffset: [round2(2.6 * actorDir), 0.5, 0],
         slowMoFactor: 1.0,
         caption: `Emboscada Furtiva: ${actor.blueprintName} rompe camuflaje a quemarropa`,
       };
@@ -983,7 +1110,7 @@ export function generateCameraScript(log: BattleLog): CameraScript {
         rollDeg: round2(2 * sideFlip),
         endRollDeg: round2(-6 * sideFlip),
         shakeIntensity: 0.45,
-        lookOffset: [0, 2, 0],
+        lookOffset: [0, 1.8, 0],
         slowMoFactor: 1.0,
         caption: `Pulso EMP: ${hacker.blueprintName} → ${victim.blueprintName}`,
       };
@@ -1052,7 +1179,11 @@ export function generateCameraScript(log: BattleLog): CameraScript {
           rollDeg: round2(2.5 * sideFlip),
           endRollDeg: round2(-6 * sideFlip),
           shakeIntensity: 0.45,
-          lookOffset: [round2(ux * 6), 1.5, round2(uz * 6)],
+          lookOffset: [
+            round2(ux * 3.2 * shooterScale),
+            round2(1.0 * shooterScale),
+            round2(uz * 3.2 * shooterScale),
+          ],
           slowMoFactor: 1.0,
           caption: `Barrido Táctico: ${pair.shooter.blueprintName} (${weaponActionLabel(pair.weaponId)}) → ${pair.target.blueprintName}`,
         };
@@ -1067,10 +1198,9 @@ export function generateCameraScript(log: BattleLog): CameraScript {
         const scale = clamp(hero.meta.radius / 8.5, 0.85, 1.75);
         const startFov = round2(rng.range(32, 35));
         const endFov = round2(rng.range(28, 31));
-        const secId =
-          hero.frame.targetId && isEntityAliveDuring(metaMap.get(hero.frame.targetId), sStart, sEnd)
-            ? hero.frame.targetId
-            : undefined;
+        const secId = isVisibleDuring(hero.frame.targetId ?? undefined, sStart, sEnd)
+          ? hero.frame.targetId!
+          : undefined;
 
         return {
           id: nextShotId(),
@@ -1096,7 +1226,7 @@ export function generateCameraScript(log: BattleLog): CameraScript {
           rollDeg: round2(-3 * sideFlip),
           endRollDeg: round2(2.5 * sideFlip),
           shakeIntensity: 0.22,
-          lookOffset: [round2(7 * scale * dirSign), round2(2.5 * scale), 0],
+          lookOffset: [round2(5.0 * scale * dirSign), round2(1.5 * scale), 0],
           slowMoFactor: 1.0,
           caption: `Andanada Capital: ${hero.meta.blueprintName} desata fuego pesado`,
         };
@@ -1107,11 +1237,9 @@ export function generateCameraScript(log: BattleLog): CameraScript {
       const actor = pickOverShoulderActor(log, sStart, sEnd, lastFocusId, firingIds);
       if (actor) {
         const scale = clamp(actor.meta.radius / 5.5, 0.8, 1.8);
-        const secId =
-          actor.frame.targetId &&
-          isEntityAliveDuring(metaMap.get(actor.frame.targetId), sStart, sEnd)
-            ? actor.frame.targetId
-            : undefined;
+        const secId = isVisibleDuring(actor.frame.targetId ?? undefined, sStart, sEnd)
+          ? actor.frame.targetId!
+          : undefined;
         const tgtFrame = secId
           ? getEntityFrameAt(log, entityIndexMap, secId, (sStart + sEnd) * 0.5)
           : null;
@@ -1158,7 +1286,7 @@ export function generateCameraScript(log: BattleLog): CameraScript {
           rollDeg: round2(-2 * sideFlip),
           endRollDeg: round2(3 * sideFlip),
           shakeIntensity: 0.18,
-          lookOffset: [round2(fx * 18), round2(fy * 8 + 2), round2(fz * 18)],
+          lookOffset: [round2(fx * 3.8 * scale), round2(fy * 1.5 * scale + 1.0), round2(fz * 3.8 * scale)],
           slowMoFactor: 1.0,
           caption: `Plano de Flanco: ${actor.meta.blueprintName} en corrida de ataque`,
         };
@@ -1171,11 +1299,9 @@ export function generateCameraScript(log: BattleLog): CameraScript {
         const dirSign = fighter.meta.side === 'defender' ? -1 : 1;
         const startFov = round2(rng.range(60, 66));
         const endFov = round2(rng.range(58, 62));
-        const secId =
-          fighter.frame.targetId &&
-          isEntityAliveDuring(metaMap.get(fighter.frame.targetId), sStart, sEnd)
-            ? fighter.frame.targetId
-            : undefined;
+        const secId = isVisibleDuring(fighter.frame.targetId ?? undefined, sStart, sEnd)
+          ? fighter.frame.targetId!
+          : undefined;
 
         return {
           id: nextShotId(),
@@ -1186,14 +1312,14 @@ export function generateCameraScript(log: BattleLog): CameraScript {
           focusEntityId: fighter.meta.id,
           secondaryEntityId: secId,
           anchorPos: [fighter.frame.x, fighter.frame.y, fighter.frame.z],
-          offset: [round2(-11 * dirSign), 5.5, round2(15 * sideFlip)],
-          endOffset: [round2(-8 * dirSign), 3.0, round2(-11 * sideFlip)],
+          offset: [round2(-12 * dirSign), 5.5, round2(15 * sideFlip)],
+          endOffset: [round2(-10 * dirSign), 3.5, round2(-13 * sideFlip)],
           fov: startFov,
           endFov,
           rollDeg: round2(12 * sideFlip),
           endRollDeg: round2(-14 * sideFlip),
           shakeIntensity: 0.32,
-          lookOffset: [round2(8 * dirSign), 0, 0],
+          lookOffset: [round2(2.6 * dirSign), 0.5, 0],
           slowMoFactor: 1.0,
           caption: `Persecución de Escuadrón: ${fighter.meta.blueprintName} entre fuego Flak`,
         };
@@ -1201,7 +1327,7 @@ export function generateCameraScript(log: BattleLog): CameraScript {
     }
 
     // Fallback tactical cluster tracking shot
-    const cluster = computeClusterCenter(log, sStart, sEnd, windowEvents, metaMap);
+    const cluster = computeClusterCenter(log, sStart, sEnd, windowEvents, metaMap, entityIndexMap);
     return {
       id: nextShotId(),
       startTime: sStart,
@@ -1269,7 +1395,7 @@ export function generateCameraScript(log: BattleLog): CameraScript {
     const victimMeta = win.event.actorId ? metaMap.get(win.event.actorId) : undefined;
     const radiusScale = victimMeta ? clamp(victimMeta.radius / 9, 0.9, 1.75) : 1.15;
     const sideFlip = rng.chance(0.5) ? 1 : -1;
-    const slowMoFactor = victimMeta?.hullId === 'dreadnaught' ? 0.3 : 0.35;
+    const slowMoFactor = 0.3;
 
     shots.push({
       id: nextShotId(),
@@ -1277,7 +1403,8 @@ export function generateCameraScript(log: BattleLog): CameraScript {
       endTime: win.endTime,
       act: 2,
       shotType: 'slowmo_kill',
-      focusEntityId: win.event.actorId,
+      focusEntityId:
+        victimMeta && victimMeta.spawnTime <= cursor + 1e-6 ? victimMeta.id : undefined,
       secondaryEntityId: win.event.targetId,
       anchorPos: win.event.position,
       offset: [
@@ -1295,7 +1422,7 @@ export function generateCameraScript(log: BattleLog): CameraScript {
       rollDeg: round2(-4 * sideFlip),
       endRollDeg: round2(6 * sideFlip),
       shakeIntensity: 0.9,
-      lookOffset: [0, round2(2 * radiusScale), 0],
+      lookOffset: [0, round2(1.5 * radiusScale), 0],
       slowMoFactor,
       caption: victimMeta
         ? `Detonación Crítica: ${victimMeta.blueprintName} destruido`
@@ -1320,7 +1447,6 @@ export function generateCameraScript(log: BattleLog): CameraScript {
   // ACT 3: Decisive Closing Sweep & Dignified Aftermath Orbit (cursor .. duration)
   // =========================================================================
   const act3Len = round2(duration - cursor);
-  const flagship = pickWinningFlagship(log);
   const victoryName =
     log.winner === 'attacker'
       ? log.setup.attacker.playerName
@@ -1331,6 +1457,7 @@ export function generateCameraScript(log: BattleLog): CameraScript {
 
   if (act3Len >= 8.5) {
     const orbitStart = round2(duration - 6.0);
+    const flagship = pickWinningFlagship(log, orbitStart);
     const sweepHero = pickHeroCapital(
       log,
       cursor,
@@ -1360,7 +1487,7 @@ export function generateCameraScript(log: BattleLog): CameraScript {
       rollDeg: round2(-2.5 * orbitSide),
       endRollDeg: round2(1.5 * orbitSide),
       shakeIntensity: 0.14,
-      lookOffset: [round2(6 * sweepScale * sweepDir), 2, 0],
+      lookOffset: [round2(4.5 * sweepScale * sweepDir), 1.5, 0],
       slowMoFactor: 1.0,
       caption: `Barrido Decisivo: ${victoryName} asegura la órbita`,
     });
@@ -1389,6 +1516,7 @@ export function generateCameraScript(log: BattleLog): CameraScript {
         : `Órbita Final sobre ${log.setup.planetName}`,
     });
   } else if (act3Len > 0) {
+    const flagship = pickWinningFlagship(log, cursor);
     shots.push({
       id: nextShotId(),
       startTime: cursor,
@@ -1425,14 +1553,57 @@ export function generateCameraScript(log: BattleLog): CameraScript {
     shots[shots.length - 1].endTime = duration;
   }
 
-  // Final focus-liveness validation pass (guards against absorbed slivers extending past deathTime)
+  // Final focus-liveness, spawn-order, cloak-exclusion, and lookOffset-proportion validation pass
   for (const shot of shots) {
-    if (shot.shotType === 'slowmo_kill' || shot.shotType === 'aftermath_orbit') {
+    if (shot.lookOffset) {
+      shot.lookOffset = clampLookOffset(shot.lookOffset, shot.offset, shot.endOffset, 0.24);
+    }
+
+    if (shot.shotType === 'warp_arrival') {
       continue;
     }
+
+    if (shot.shotType === 'slowmo_kill') {
+      if (shot.focusEntityId) {
+        const meta = metaMap.get(shot.focusEntityId);
+        if (!meta || meta.spawnTime > shot.startTime + 1e-6) {
+          shot.focusEntityId = undefined;
+        }
+      }
+      continue;
+    }
+
+    if (shot.shotType === 'aftermath_orbit') {
+      if (shot.focusEntityId) {
+        const meta = metaMap.get(shot.focusEntityId);
+        const idx = entityIndexMap.get(shot.focusEntityId);
+        const invalid =
+          !meta ||
+          idx === undefined ||
+          meta.spawnTime > shot.startTime + 1e-6 ||
+          isEntityCloakedDuring(log, idx, shot.startTime, shot.endTime);
+        if (invalid) {
+          const replacement = pickWinningFlagship(log, shot.startTime);
+          if (replacement) {
+            shot.focusEntityId = replacement.meta.id;
+            shot.anchorPos = [replacement.frame.x, replacement.frame.y, replacement.frame.z];
+          } else {
+            shot.focusEntityId = undefined;
+          }
+        }
+      }
+      continue;
+    }
+
     if (shot.focusEntityId) {
       const meta = metaMap.get(shot.focusEntityId);
-      if (!isEntityAliveDuring(meta, shot.startTime, shot.endTime)) {
+      const idx = entityIndexMap.get(shot.focusEntityId);
+      const invalid =
+        !meta ||
+        idx === undefined ||
+        !isEntityAliveDuring(meta, shot.startTime, shot.endTime) ||
+        isEntityCloakedDuring(log, idx, shot.startTime, shot.endTime);
+      if (invalid) {
         const replacement =
           shot.shotType === 'dogfight_chase'
             ? pickDogfightActor(log, shot.startTime, shot.endTime, undefined)
@@ -1447,16 +1618,36 @@ export function generateCameraScript(log: BattleLog): CameraScript {
         }
       }
     }
+
+    if (shot.secondaryEntityId) {
+      const secMeta = metaMap.get(shot.secondaryEntityId);
+      const secIdx = entityIndexMap.get(shot.secondaryEntityId);
+      if (
+        !secMeta ||
+        secIdx === undefined ||
+        !isEntityAliveDuring(secMeta, shot.startTime, shot.endTime) ||
+        isEntityCloakedDuring(log, secIdx, shot.startTime, shot.endTime)
+      ) {
+        shot.secondaryEntityId = undefined;
+      }
+    }
+
     if (shot.whipToEntityId) {
       const whipMeta = metaMap.get(shot.whipToEntityId);
+      const whipIdx = entityIndexMap.get(shot.whipToEntityId);
       const wt = clamp(
         shot.whipTime ?? round2(shot.startTime + (shot.endTime - shot.startTime) * 0.45),
         round2(shot.startTime + 0.2),
         round2(shot.endTime - 0.2),
       );
       shot.whipTime = wt;
-      if (!isEntityAliveDuring(whipMeta, wt, shot.endTime)) {
-        const alivePool = findEntitiesAliveAcross(log, wt, shot.endTime).filter(
+      if (
+        !whipMeta ||
+        whipIdx === undefined ||
+        !isEntityAliveDuring(whipMeta, wt, shot.endTime) ||
+        isEntityCloakedDuring(log, whipIdx, wt, shot.endTime)
+      ) {
+        const alivePool = findEntitiesAliveAcross(log, wt, shot.endTime, true).filter(
           (item) => item.meta.id !== shot.focusEntityId,
         );
         if (alivePool.length > 0) {

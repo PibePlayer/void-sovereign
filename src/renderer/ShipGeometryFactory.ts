@@ -2,7 +2,7 @@ import * as THREE from 'three';
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import { FACTIONS, HULLS } from '../core/data/catalog';
 import { Mulberry32 } from '../core/prng';
-import { BattleSide, FactionId, HullId } from '../core/types';
+import { BattleSide, FactionId, HullId, ShipSectionId } from '../core/types';
 
 export type ShipModelKind = HullId | 'drone';
 
@@ -46,6 +46,20 @@ export interface InstancedShipAssets {
     THREE.MeshStandardMaterial,
   ];
   boundingRadius: number;
+}
+
+export interface ShipSectionGeometry {
+  sectionId: ShipSectionId;
+  /** Center of mass in intact ship-local space */
+  com: [number, number, number];
+  /** Bounding radius of this detached structural chunk */
+  radius: number;
+  /** Merged 3-material geometry (primary/secondary/emissive) shifted so chunk origin = (0,0,0) at its COM! */
+  geometry: THREE.BufferGeometry;
+  /** Glowing exposed interior bulkhead/girder fracture cap geometry in chunk-local space */
+  fractureCapGeometry: THREE.BufferGeometry;
+  /** Local relative mass weight (0.1 .. 1.0) for real rigid-body impulse physics */
+  massWeight: number;
 }
 
 interface PartCollector {
@@ -201,14 +215,53 @@ function createHullLayerMaps(
           .clone()
           .lerp(toneShift > 0 ? plateLight : plateDark, Math.abs(toneShift) * 2.1);
 
-        // Plate albedo fill
-        actx.fillStyle = toRgb(pCol);
+        // Plate albedo fill with subtle brushed specular gradient for close-up depth
+        if (pw >= 48 && bh >= 24) {
+          const plateGrad = actx.createLinearGradient(curX, curY, curX + pw, curY + bh);
+          const sheenAlpha = faction === 'vaelori' ? 0.08 : faction === 'ironclad' ? 0.06 : 0.07;
+          plateGrad.addColorStop(0, toRgb(pCol.clone().lerp(plateLight, sheenAlpha)));
+          plateGrad.addColorStop(0.55, toRgb(pCol));
+          plateGrad.addColorStop(1, toRgb(pCol.clone().lerp(plateDark, sheenAlpha * 1.25)));
+          actx.fillStyle = plateGrad;
+        } else {
+          actx.fillStyle = toRgb(pCol);
+        }
         actx.fillRect(curX + 1, curY + 1, pw - 2, bh - 2);
 
+        // Ambient-occlusion grime hugging panel seams & seam-intersection corners
+        const aoDepth = Math.min(5, Math.floor(Math.min(pw, bh) * 0.16));
+        const aoStrength = faction === 'ironclad' ? 0.2 : faction === 'klyx' ? 0.17 : 0.12;
+        if (aoDepth >= 2) {
+          const topAo = actx.createLinearGradient(curX, curY + 1, curX, curY + 1 + aoDepth);
+          topAo.addColorStop(0, `rgba(6,9,14,${aoStrength})`);
+          topAo.addColorStop(1, 'rgba(6,9,14,0)');
+          actx.fillStyle = topAo;
+          actx.fillRect(curX + 1, curY + 1, pw - 2, aoDepth);
+
+          const botAo = actx.createLinearGradient(curX, curY + bh - 1, curX, curY + bh - 1 - aoDepth);
+          botAo.addColorStop(0, `rgba(6,9,14,${aoStrength * 1.15})`);
+          botAo.addColorStop(1, 'rgba(6,9,14,0)');
+          actx.fillStyle = botAo;
+          actx.fillRect(curX + 1, curY + bh - 1 - aoDepth, pw - 2, aoDepth);
+
+          const leftAo = actx.createLinearGradient(curX + 1, curY, curX + 1 + aoDepth, curY);
+          leftAo.addColorStop(0, `rgba(6,9,14,${aoStrength * 0.85})`);
+          leftAo.addColorStop(1, 'rgba(6,9,14,0)');
+          actx.fillStyle = leftAo;
+          actx.fillRect(curX + 1, curY + 1, aoDepth, bh - 2);
+
+          // Subtle corner occlusion pockets where panel seams meet
+          actx.fillStyle = `rgba(5,7,11,${aoStrength * 0.9})`;
+          actx.fillRect(curX + 1, curY + 1, 3, 3);
+          actx.fillRect(curX + pw - 4, curY + 1, 3, 3);
+          actx.fillRect(curX + 1, curY + bh - 4, 3, 3);
+          actx.fillRect(curX + pw - 4, curY + bh - 4, 3, 3);
+        }
+
         // Delicate directional brushed-metal specular bevel (1px hairline)
-        actx.fillStyle = 'rgba(255,255,255,0.045)';
+        actx.fillStyle = faction === 'vaelori' ? 'rgba(255,250,235,0.075)' : 'rgba(255,255,255,0.055)';
         actx.fillRect(curX + 1, curY + 1, pw - 2, 1);
-        actx.fillStyle = 'rgba(0,0,0,0.1)';
+        actx.fillStyle = 'rgba(0,0,0,0.12)';
         actx.fillRect(curX + 1, curY + bh - 2, pw - 2, 1);
 
         // Soft hairline aerospace panel seam
@@ -224,10 +277,15 @@ function createHullLayerMaps(
         bctx.lineWidth = 1.25;
         bctx.strokeRect(curX + 0.5, curY + 0.5, pw - 1, bh - 1);
 
-        // Roughness variation strictly within brushed satin range (0.36..0.58 => bytes 92..148)
-        const rVal = Math.max(92, Math.min(148, Math.round(baseRough + rng.range(-18, 20))));
+        // Richer specular contrast: satin-brushed interiors with matte occluded seam crevices
+        const rVal = Math.max(88, Math.min(152, Math.round(baseRough + rng.range(-22, 22))));
         rctx.fillStyle = `rgb(${rVal},${rVal},${rVal})`;
         rctx.fillRect(curX + 1, curY + 1, pw - 2, bh - 2);
+        if (aoDepth >= 2) {
+          rctx.strokeStyle = 'rgba(178,178,178,0.42)';
+          rctx.lineWidth = 2.5;
+          rctx.strokeRect(curX + 1.5, curY + 1.5, pw - 3, bh - 3);
+        }
         rctx.strokeStyle = seamRough;
         rctx.lineWidth = 1.25;
         rctx.strokeRect(curX + 0.5, curY + 0.5, pw - 1, bh - 1);
@@ -238,15 +296,18 @@ function createHullLayerMaps(
           const hh = Math.floor(bh * rng.range(0.38, 0.56));
           const hx = curX + Math.floor(rng.range(8, pw - hw - 8));
           const hy = curY + Math.floor(rng.range(5, bh - hh - 5));
-          const hCol = pCol.clone().multiplyScalar(0.93);
+          const hCol = pCol.clone().multiplyScalar(0.92);
           actx.fillStyle = toRgb(hCol);
           actx.fillRect(hx, hy, hw, hh);
-          actx.strokeStyle = `rgba(10,14,20,${seamAlpha * 0.85})`;
+          actx.strokeStyle = `rgba(10,14,20,${seamAlpha * 0.9})`;
           actx.lineWidth = 1;
           actx.strokeRect(hx + 0.5, hy + 0.5, hw - 1, hh - 1);
           bctx.strokeStyle = seamBump;
           bctx.lineWidth = 1;
           bctx.strokeRect(hx + 0.5, hy + 0.5, hw - 1, hh - 1);
+          rctx.strokeStyle = 'rgba(172,172,172,0.5)';
+          rctx.lineWidth = 1.5;
+          rctx.strokeRect(hx + 0.5, hy + 0.5, hw - 1, hh - 1);
         }
 
         // Subtle faction micro-detail
@@ -259,39 +320,56 @@ function createHullLayerMaps(
             [curX + pw - rInset, curY + bh - rInset],
           ];
           for (const [rx, ry] of corners) {
-            actx.fillStyle = 'rgba(12,16,22,0.34)';
+            // Tiny AO grime halo around heavy bolted rivets
+            actx.fillStyle = 'rgba(6,8,12,0.22)';
+            actx.fillRect(rx - 2, ry - 2, 4, 4);
+            actx.fillStyle = 'rgba(12,16,22,0.42)';
             actx.fillRect(rx - 1, ry - 1, 2, 2);
-            bctx.fillStyle = '#c8c8c8';
+            bctx.fillStyle = '#d0d0d0';
             bctx.fillRect(rx - 1, ry - 1, 2, 2);
+            rctx.fillStyle = '#5e5e5e';
+            rctx.fillRect(rx - 1, ry - 1, 2, 2);
           }
         } else if (faction === 'vaelori' && pw >= 68 && bh >= 32 && rng.chance(0.24)) {
-          // Subtle longitudinal aerospace filigree rib
-          actx.strokeStyle = toRgb(plateLight, 0.22);
+          // Subtle longitudinal aerospace filigree rib with polished specular crest
+          actx.strokeStyle = toRgb(plateLight, 0.28);
           actx.lineWidth = 1;
           actx.beginPath();
           actx.moveTo(curX + 6, curY + bh * 0.5);
           actx.lineTo(curX + pw - 6, curY + bh * 0.5);
           actx.stroke();
-          bctx.strokeStyle = '#a4a4a4';
+          bctx.strokeStyle = '#a8a8a8';
           bctx.lineWidth = 1;
           bctx.beginPath();
           bctx.moveTo(curX + 6, curY + bh * 0.5);
           bctx.lineTo(curX + pw - 6, curY + bh * 0.5);
           bctx.stroke();
+          rctx.strokeStyle = '#585858';
+          rctx.lineWidth = 1;
+          rctx.beginPath();
+          rctx.moveTo(curX + 6, curY + bh * 0.5);
+          rctx.lineTo(curX + pw - 6, curY + bh * 0.5);
+          rctx.stroke();
         } else if (faction === 'klyx' && rng.chance(0.45)) {
-          // Subtle diagonal chitin facet rib
-          actx.strokeStyle = 'rgba(8,22,26,0.34)';
+          // Subtle diagonal chitin facet rib with glossy raised ridge & matte trough
+          actx.strokeStyle = 'rgba(8,22,26,0.38)';
           actx.lineWidth = 1.25;
           actx.beginPath();
           actx.moveTo(curX + 2, curY + bh - 2);
           actx.lineTo(curX + pw - 2, curY + 2);
           actx.stroke();
-          bctx.strokeStyle = '#a6a6a6';
+          bctx.strokeStyle = '#aeaeae';
           bctx.lineWidth = 1.25;
           bctx.beginPath();
           bctx.moveTo(curX + 3, curY + bh - 3);
           bctx.lineTo(curX + pw - 3, curY + 3);
           bctx.stroke();
+          rctx.strokeStyle = '#545454';
+          rctx.lineWidth = 1.25;
+          rctx.beginPath();
+          rctx.moveTo(curX + 3, curY + bh - 3);
+          rctx.lineTo(curX + pw - 3, curY + 3);
+          rctx.stroke();
         }
 
         curX += pw;
@@ -1635,11 +1713,1033 @@ export function getShipBoundingRadius(hullId: HullId, isDrone: boolean): number 
   return HULLS[hullId].radius;
 }
 
+// ============================================================================
+// Anatomical 3D Hull Fracture Partitioning & Molten Bulkhead Cap Generator
+// ============================================================================
+
+const ALL_SHIP_SECTIONS: readonly ShipSectionId[] = [
+  'bow',
+  'core',
+  'port',
+  'starboard',
+  'bridge',
+  'engines',
+];
+
+interface MoltenTexturePack {
+  albedo: THREE.CanvasTexture;
+  bump: THREE.CanvasTexture;
+  emissive: THREE.CanvasTexture;
+}
+
+/**
+ * Procedural 256x256 exposed fractured warship interior texture:
+ * charred dark twisted steel bulkheads laced with incandescent molten cracks & torn deck ribs.
+ */
+function createMoltenFractureTextures(): MoltenTexturePack {
+  const size = 256;
+  const rng = new Mulberry32(0x7f4a21c9);
+
+  const albedoCanvas = document.createElement('canvas');
+  albedoCanvas.width = size;
+  albedoCanvas.height = size;
+  const actx = albedoCanvas.getContext('2d');
+
+  const bumpCanvas = document.createElement('canvas');
+  bumpCanvas.width = size;
+  bumpCanvas.height = size;
+  const bctx = bumpCanvas.getContext('2d');
+
+  const emissiveCanvas = document.createElement('canvas');
+  emissiveCanvas.width = size;
+  emissiveCanvas.height = size;
+  const ectx = emissiveCanvas.getContext('2d');
+
+  if (actx && bctx && ectx) {
+    // ~65% dark charred charcoal steel/slag structural bulkhead background
+    actx.fillStyle = '#141215';
+    actx.fillRect(0, 0, size, size);
+
+    bctx.fillStyle = '#686868';
+    bctx.fillRect(0, 0, size, size);
+
+    // Pure pitch-black base emissive so charred steel plates stay dark & metallic!
+    ectx.fillStyle = '#000000';
+    ectx.fillRect(0, 0, size, size);
+
+    // Exposed dark structural deck ribs, cross-girders & torn hull bulkheads
+    for (let i = 0; i < 28; i++) {
+      const horiz = rng.chance(0.55);
+      const pos = rng.range(0, size);
+      const thick = rng.range(5, 16);
+      actx.fillStyle = rng.chance(0.55) ? '#1f1c20' : '#0f0d10';
+      bctx.fillStyle = rng.chance(0.5) ? '#bcbcbc' : '#343434';
+      if (horiz) {
+        actx.fillRect(0, pos, size, thick);
+        bctx.fillRect(0, pos, size, thick);
+      } else {
+        actx.fillRect(pos, 0, thick, size);
+        bctx.fillRect(pos, 0, thick, size);
+      }
+    }
+
+    // Concentrated sheared molten hot-pockets along torn deck seams (~12% area)
+    for (let i = 0; i < 9; i++) {
+      const cx = rng.range(16, size - 16);
+      const cy = rng.range(16, size - 16);
+      const rad = rng.range(10, 24);
+      const grad = ectx.createRadialGradient(cx, cy, 1, cx, cy, rad);
+      grad.addColorStop(0, 'rgba(255,210,122,0.95)');
+      grad.addColorStop(0.38, 'rgba(255,122,26,0.72)');
+      grad.addColorStop(0.75, 'rgba(130,24,6,0.22)');
+      grad.addColorStop(1, 'rgba(0,0,0,0)');
+      ectx.fillStyle = grad;
+      ectx.beginPath();
+      ectx.arc(cx, cy, rad, 0, Math.PI * 2);
+      ectx.fill();
+
+      actx.fillStyle = 'rgba(48,22,14,0.45)';
+      actx.beginPath();
+      actx.arc(cx, cy, rad * 0.65, 0, Math.PI * 2);
+      actx.fill();
+    }
+
+    // Crisp high-contrast jagged glowing orange/amber/gold molten fracture veins (~23% area)
+    for (let v = 0; v < 22; v++) {
+      let x = rng.range(0, size);
+      let y = rng.range(0, size);
+      const segs = 4 + Math.floor(rng.range(0, 5));
+      const width = rng.range(1.2, 2.8);
+
+      const pts: [number, number][] = [[x, y]];
+      for (let s = 0; s < segs; s++) {
+        x += rng.range(-30, 30);
+        y += rng.range(-30, 30);
+        pts.push([x, y]);
+      }
+
+      // Outer molten orange heat halo strictly hugging the fissure
+      ectx.strokeStyle = 'rgba(255,122,26,0.82)';
+      ectx.lineWidth = width * 2.1;
+      ectx.beginPath();
+      ectx.moveTo(pts[0][0], pts[0][1]);
+      for (let s = 1; s < pts.length; s++) ectx.lineTo(pts[s][0], pts[s][1]);
+      ectx.stroke();
+
+      // Razor amber-gold incandescent crack core
+      ectx.strokeStyle = 'rgba(255,210,122,0.98)';
+      ectx.lineWidth = Math.max(0.85, width * 0.72);
+      ectx.beginPath();
+      ectx.moveTo(pts[0][0], pts[0][1]);
+      for (let s = 1; s < pts.length; s++) ectx.lineTo(pts[s][0], pts[s][1]);
+      ectx.stroke();
+
+      // Match deep torn fissure in albedo + bump
+      actx.strokeStyle = 'rgba(84,32,12,0.75)';
+      actx.lineWidth = width * 1.6;
+      actx.beginPath();
+      actx.moveTo(pts[0][0], pts[0][1]);
+      for (let s = 1; s < pts.length; s++) actx.lineTo(pts[s][0], pts[s][1]);
+      actx.stroke();
+
+      bctx.strokeStyle = '#1a1a1a';
+      bctx.lineWidth = width * 1.4;
+      bctx.beginPath();
+      bctx.moveTo(pts[0][0], pts[0][1]);
+      for (let s = 1; s < pts.length; s++) bctx.lineTo(pts[s][0], pts[s][1]);
+      bctx.stroke();
+    }
+
+    // Fine charred pitting, scorched steel flakes & rough slag speckle
+    for (let i = 0; i < 190; i++) {
+      const px = rng.range(0, size);
+      const py = rng.range(0, size);
+      const ps = rng.range(2, 6);
+      actx.fillStyle = rng.chance(0.6) ? 'rgba(8,7,9,0.68)' : 'rgba(46,42,46,0.48)';
+      actx.fillRect(px, py, ps, ps);
+      bctx.fillStyle = rng.chance(0.5) ? '#282828' : '#d6d6d6';
+      bctx.fillRect(px, py, ps, ps);
+    }
+  }
+
+  return {
+    albedo: configureRepeatTexture(albedoCanvas, true),
+    bump: configureRepeatTexture(bumpCanvas, false),
+    emissive: configureRepeatTexture(emissiveCanvas, true),
+  };
+}
+
+/** Zero-area single-triangle geometry keeping 3-group material index mapping valid when a bucket is empty */
+function createDegeneratePlaceholderGeometry(): THREE.BufferGeometry {
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(9), 3));
+  geo.setAttribute('normal', new THREE.BufferAttribute(new Float32Array([0, 1, 0, 0, 1, 0, 0, 1, 0]), 3));
+  geo.setAttribute('uv', new THREE.BufferAttribute(new Float32Array(6), 2));
+  return geo;
+}
+
+function mergeBucketOrDegenerate(parts: THREE.BufferGeometry[]): THREE.BufferGeometry {
+  if (parts.length === 0) {
+    return createDegeneratePlaceholderGeometry();
+  }
+  const merged = mergeGeometries(parts, false);
+  for (const p of parts) {
+    p.dispose();
+  }
+  if (!merged) {
+    return createDegeneratePlaceholderGeometry();
+  }
+  return merged;
+}
+
+/**
+ * Midpoint-subdivides triangles whose longest edge exceeds maxEdgeLen (up to maxPasses)
+ * so large monolithic hull boxes/cylinders/rings fracture cleanly across anatomical seams.
+ */
+function subdivideLargeTriangles(
+  geo: THREE.BufferGeometry,
+  maxEdgeLen: number,
+  maxPasses = 2,
+): THREE.BufferGeometry {
+  const maxSq = maxEdgeLen * maxEdgeLen;
+  let current = geo;
+
+  for (let pass = 0; pass < maxPasses; pass++) {
+    const pos = current.getAttribute('position');
+    const norm = current.getAttribute('normal');
+    const uv = current.getAttribute('uv');
+    if (!pos || !norm || !uv) break;
+
+    let needsSplit = false;
+    const triCount = Math.floor(pos.count / 3);
+    for (let t = 0; t < triCount; t++) {
+      const i0 = t * 3;
+      const i1 = i0 + 1;
+      const i2 = i0 + 2;
+      const d01 =
+        (pos.getX(i1) - pos.getX(i0)) ** 2 +
+        (pos.getY(i1) - pos.getY(i0)) ** 2 +
+        (pos.getZ(i1) - pos.getZ(i0)) ** 2;
+      const d12 =
+        (pos.getX(i2) - pos.getX(i1)) ** 2 +
+        (pos.getY(i2) - pos.getY(i1)) ** 2 +
+        (pos.getZ(i2) - pos.getZ(i1)) ** 2;
+      const d20 =
+        (pos.getX(i0) - pos.getX(i2)) ** 2 +
+        (pos.getY(i0) - pos.getY(i2)) ** 2 +
+        (pos.getZ(i0) - pos.getZ(i2)) ** 2;
+      if (d01 > maxSq || d12 > maxSq || d20 > maxSq) {
+        needsSplit = true;
+        break;
+      }
+    }
+    if (!needsSplit) break;
+
+    const outPos: number[] = [];
+    const outNorm: number[] = [];
+    const outUv: number[] = [];
+
+    const pushVert = (
+      px: number,
+      py: number,
+      pz: number,
+      nx: number,
+      ny: number,
+      nz: number,
+      u: number,
+      v: number,
+    ) => {
+      outPos.push(px, py, pz);
+      outNorm.push(nx, ny, nz);
+      outUv.push(u, v);
+    };
+
+    const pushMid = (a: number, b: number): [number, number, number, number, number, number, number, number] => {
+      const px = (pos.getX(a) + pos.getX(b)) * 0.5;
+      const py = (pos.getY(a) + pos.getY(b)) * 0.5;
+      const pz = (pos.getZ(a) + pos.getZ(b)) * 0.5;
+      let nx = norm.getX(a) + norm.getX(b);
+      let ny = norm.getY(a) + norm.getY(b);
+      let nz = norm.getZ(a) + norm.getZ(b);
+      const nl = Math.hypot(nx, ny, nz);
+      if (nl > 1e-5) {
+        nx /= nl;
+        ny /= nl;
+        nz /= nl;
+      } else {
+        nx = 0;
+        ny = 1;
+        nz = 0;
+      }
+      const u = (uv.getX(a) + uv.getX(b)) * 0.5;
+      const v = (uv.getY(a) + uv.getY(b)) * 0.5;
+      return [px, py, pz, nx, ny, nz, u, v];
+    };
+
+    for (let t = 0; t < triCount; t++) {
+      const i0 = t * 3;
+      const i1 = i0 + 1;
+      const i2 = i0 + 2;
+      const d01 =
+        (pos.getX(i1) - pos.getX(i0)) ** 2 +
+        (pos.getY(i1) - pos.getY(i0)) ** 2 +
+        (pos.getZ(i1) - pos.getZ(i0)) ** 2;
+      const d12 =
+        (pos.getX(i2) - pos.getX(i1)) ** 2 +
+        (pos.getY(i2) - pos.getY(i1)) ** 2 +
+        (pos.getZ(i2) - pos.getZ(i1)) ** 2;
+      const d20 =
+        (pos.getX(i0) - pos.getX(i2)) ** 2 +
+        (pos.getY(i0) - pos.getY(i2)) ** 2 +
+        (pos.getZ(i0) - pos.getZ(i2)) ** 2;
+
+      if (d01 <= maxSq && d12 <= maxSq && d20 <= maxSq) {
+        for (const idx of [i0, i1, i2]) {
+          pushVert(
+            pos.getX(idx),
+            pos.getY(idx),
+            pos.getZ(idx),
+            norm.getX(idx),
+            norm.getY(idx),
+            norm.getZ(idx),
+            uv.getX(idx),
+            uv.getY(idx),
+          );
+        }
+      } else {
+        const m01 = pushMid(i0, i1);
+        const m12 = pushMid(i1, i2);
+        const m20 = pushMid(i2, i0);
+        const v0: [number, number, number, number, number, number, number, number] = [
+          pos.getX(i0), pos.getY(i0), pos.getZ(i0),
+          norm.getX(i0), norm.getY(i0), norm.getZ(i0),
+          uv.getX(i0), uv.getY(i0),
+        ];
+        const v1: [number, number, number, number, number, number, number, number] = [
+          pos.getX(i1), pos.getY(i1), pos.getZ(i1),
+          norm.getX(i1), norm.getY(i1), norm.getZ(i1),
+          uv.getX(i1), uv.getY(i1),
+        ];
+        const v2: [number, number, number, number, number, number, number, number] = [
+          pos.getX(i2), pos.getY(i2), pos.getZ(i2),
+          norm.getX(i2), norm.getY(i2), norm.getZ(i2),
+          uv.getX(i2), uv.getY(i2),
+        ];
+        // 4 child triangles
+        pushVert(...v0); pushVert(...m01); pushVert(...m20);
+        pushVert(...m01); pushVert(...v1); pushVert(...m12);
+        pushVert(...m20); pushVert(...m12); pushVert(...v2);
+        pushVert(...m01); pushVert(...m12); pushVert(...m20);
+      }
+    }
+
+    const next = new THREE.BufferGeometry();
+    next.setAttribute('position', new THREE.BufferAttribute(new Float32Array(outPos), 3));
+    next.setAttribute('normal', new THREE.BufferAttribute(new Float32Array(outNorm), 3));
+    next.setAttribute('uv', new THREE.BufferAttribute(new Float32Array(outUv), 2));
+    if (current !== geo) {
+      current.dispose();
+    }
+    current = next;
+  }
+
+  return current;
+}
+
+function classifyPointToSection(
+  x: number,
+  y: number,
+  z: number,
+  center: THREE.Vector3,
+  halfExtents: THREE.Vector3,
+  seed: number,
+): ShipSectionId {
+  const nx = (x - center.x) / Math.max(0.05, halfExtents.x);
+  const ny = (y - center.y) / Math.max(0.05, halfExtents.y);
+  const nz = (z - center.z) / Math.max(0.05, halfExtents.z);
+
+  // Subtle organic jagged shear seam warp so fractures never look like flat geometric boxes
+  const warp = 0.055 * Math.sin(x * 1.45 + seed) * Math.cos(z * 1.25 - seed * 0.7);
+
+  if (ny + warp > 0.34 && Math.abs(nx) < 0.48 && nz > -0.68 && nz < 0.38) {
+    return 'bridge';
+  }
+  if (nz + warp < -0.34 && Math.abs(nx) < 0.62) {
+    return 'engines';
+  }
+  if (nz + warp > 0.3 && Math.abs(nx) < 0.56) {
+    return 'bow';
+  }
+  // ShipGeometryFactory convention: Port = -X, Starboard = +X
+  if (nx + warp < -0.24) {
+    return 'port';
+  }
+  if (nx + warp > 0.24) {
+    return 'starboard';
+  }
+  return 'core';
+}
+
+function splitGeometryByTriangles(
+  geo: THREE.BufferGeometry,
+  classify: (cx: number, cy: number, cz: number) => ShipSectionId,
+): Map<ShipSectionId, THREE.BufferGeometry> {
+  const pos = geo.getAttribute('position');
+  const norm = geo.getAttribute('normal');
+  const uv = geo.getAttribute('uv');
+  const out = new Map<ShipSectionId, { p: number[]; n: number[]; u: number[] }>();
+  if (!pos || !norm || !uv) return new Map();
+
+  const triCount = Math.floor(pos.count / 3);
+  for (let t = 0; t < triCount; t++) {
+    const i0 = t * 3;
+    const i1 = i0 + 1;
+    const i2 = i0 + 2;
+    const cx = (pos.getX(i0) + pos.getX(i1) + pos.getX(i2)) / 3;
+    const cy = (pos.getY(i0) + pos.getY(i1) + pos.getY(i2)) / 3;
+    const cz = (pos.getZ(i0) + pos.getZ(i1) + pos.getZ(i2)) / 3;
+    const sec = classify(cx, cy, cz);
+    let bucket = out.get(sec);
+    if (!bucket) {
+      bucket = { p: [], n: [], u: [] };
+      out.set(sec, bucket);
+    }
+    for (const idx of [i0, i1, i2]) {
+      bucket.p.push(pos.getX(idx), pos.getY(idx), pos.getZ(idx));
+      bucket.n.push(norm.getX(idx), norm.getY(idx), norm.getZ(idx));
+      bucket.u.push(uv.getX(idx), uv.getY(idx));
+    }
+  }
+
+  const result = new Map<ShipSectionId, THREE.BufferGeometry>();
+  for (const [sec, data] of out.entries()) {
+    if (data.p.length === 0) continue;
+    const sub = new THREE.BufferGeometry();
+    sub.setAttribute('position', new THREE.BufferAttribute(new Float32Array(data.p), 3));
+    sub.setAttribute('normal', new THREE.BufferAttribute(new Float32Array(data.n), 3));
+    sub.setAttribute('uv', new THREE.BufferAttribute(new Float32Array(data.u), 2));
+    result.set(sec, sub);
+  }
+  return result;
+}
+
+function computeAreaWeightedCentroid(geos: THREE.BufferGeometry[]): {
+  com: [number, number, number];
+  area: number;
+  vertCount: number;
+} {
+  let sx = 0;
+  let sy = 0;
+  let sz = 0;
+  let totalArea = 0;
+  let vertCount = 0;
+
+  for (const g of geos) {
+    const pos = g.getAttribute('position');
+    if (!pos) continue;
+    vertCount += pos.count;
+    const triCount = Math.floor(pos.count / 3);
+    for (let t = 0; t < triCount; t++) {
+      const i0 = t * 3;
+      const i1 = i0 + 1;
+      const i2 = i0 + 2;
+      const ax = pos.getX(i0);
+      const ay = pos.getY(i0);
+      const az = pos.getZ(i0);
+      const bx = pos.getX(i1);
+      const by = pos.getY(i1);
+      const bz = pos.getZ(i1);
+      const cx = pos.getX(i2);
+      const cy = pos.getY(i2);
+      const cz = pos.getZ(i2);
+
+      const e1x = bx - ax;
+      const e1y = by - ay;
+      const e1z = bz - az;
+      const e2x = cx - ax;
+      const e2y = cy - ay;
+      const e2z = cz - az;
+
+      const crx = e1y * e2z - e1z * e2y;
+      const cry = e1z * e2x - e1x * e2z;
+      const crz = e1x * e2y - e1y * e2x;
+      const area = 0.5 * Math.hypot(crx, cry, crz);
+      if (area <= 1e-8) continue;
+
+      sx += ((ax + bx + cx) / 3) * area;
+      sy += ((ay + by + cy) / 3) * area;
+      sz += ((az + bz + cz) / 3) * area;
+      totalArea += area;
+    }
+  }
+
+  if (totalArea <= 1e-6) {
+    return { com: [0, 0, 0], area: 0, vertCount };
+  }
+  return {
+    com: [sx / totalArea, sy / totalArea, sz / totalArea],
+    area: totalArea,
+    vertCount,
+  };
+}
+
+/**
+ * Generates jagged exposed torn interior bulkheads, bent structural I-beam girders,
+ * and glowing interior reactor/conduit ribs on the inward-facing sheared side of a hull chunk.
+ */
+function buildFractureCapGeometry(
+  chunkBox: THREE.Box3,
+  com: [number, number, number],
+  chunkRadius: number,
+  sectionId: ShipSectionId,
+  tileScale: number,
+  seed: number,
+): THREE.BufferGeometry {
+  const rng = new Mulberry32(seed);
+  const parts: THREE.BufferGeometry[] = [];
+  const size = new THREE.Vector3();
+  chunkBox.getSize(size);
+  const boxCenter = new THREE.Vector3();
+  chunkBox.getCenter(boxCenter);
+
+  const comLen = Math.hypot(com[0], com[1], com[2]);
+  const isCore = sectionId === 'core' || comLen < chunkRadius * 0.14;
+
+  const pushOrientedBox = (
+    w: number,
+    h: number,
+    d: number,
+    pos: THREE.Vector3,
+    quat: THREE.Quaternion,
+  ) => {
+    const g = new THREE.BoxGeometry(Math.max(0.05, w), Math.max(0.05, h), Math.max(0.05, d));
+    const m = new THREE.Matrix4().compose(pos, quat, new THREE.Vector3(1, 1, 1));
+    g.applyMatrix4(m);
+    parts.push(normalizeGeometry(g));
+  };
+
+  const pushJaggedSlab = (
+    radiusU: number,
+    radiusV: number,
+    thickness: number,
+    pos: THREE.Vector3,
+    quat: THREE.Quaternion,
+  ) => {
+    const pts: [number, number][] = [];
+    const vertCount = 7;
+    for (let i = 0; i < vertCount; i++) {
+      const ang = (i / vertCount) * Math.PI * 2 + rng.range(-0.18, 0.18);
+      const rScale = rng.range(0.62, 1.05);
+      pts.push([Math.cos(ang) * radiusU * rScale, Math.sin(ang) * radiusV * rScale]);
+    }
+    const g = createExtrudedFin(pts, Math.max(0.08, thickness), Math.min(0.06, thickness * 0.25));
+    const m = new THREE.Matrix4().compose(pos, quat, new THREE.Vector3(1, 1, 1));
+    g.applyMatrix4(m);
+    parts.push(normalizeGeometry(g));
+  };
+
+  const zAxis = new THREE.Vector3(0, 0, 1);
+
+  if (isCore) {
+    // Central core fractures on multiple sides: build a flush internal reactor frame & crossed torn decks
+    const coreW = Math.max(0.22, size.x * 0.48);
+    const coreH = Math.max(0.22, size.y * 0.48);
+    const coreD = Math.max(0.22, size.z * 0.48);
+
+    // Crossed jagged internal bulkheads strictly inside core cross-section
+    pushJaggedSlab(
+      coreW * 0.52,
+      coreH * 0.52,
+      Math.max(0.1, coreD * 0.12),
+      boxCenter.clone().add(new THREE.Vector3(0, 0, coreD * 0.28)),
+      new THREE.Quaternion(),
+    );
+    pushJaggedSlab(
+      coreW * 0.52,
+      coreH * 0.52,
+      Math.max(0.1, coreD * 0.12),
+      boxCenter.clone().add(new THREE.Vector3(0, 0, -coreD * 0.28)),
+      new THREE.Quaternion(),
+    );
+
+    // Radiating bent structural girders staying tightly coupled to the core hull silhouette
+    const dirs: THREE.Vector3[] = [
+      new THREE.Vector3(0, 0, 1),
+      new THREE.Vector3(0, 0, -1),
+      new THREE.Vector3(1, 0, 0),
+      new THREE.Vector3(-1, 0, 0),
+      new THREE.Vector3(0, 1, 0),
+      new THREE.Vector3(0.7, 0.25, 0.65).normalize(),
+      new THREE.Vector3(-0.7, -0.25, -0.65).normalize(),
+      new THREE.Vector3(0.65, -0.2, -0.7).normalize(),
+    ];
+    for (let i = 0; i < dirs.length; i++) {
+      const d = dirs[i].clone();
+      d.x += rng.range(-0.18, 0.18);
+      d.y += rng.range(-0.18, 0.18);
+      d.z += rng.range(-0.18, 0.18);
+      d.normalize();
+      const q = new THREE.Quaternion().setFromUnitVectors(zAxis, d);
+      const girderLen = chunkRadius * rng.range(0.32, 0.58);
+      const girderThick = Math.max(0.06, chunkRadius * rng.range(0.036, 0.065));
+      const p = boxCenter
+        .clone()
+        .addScaledVector(d, chunkRadius * rng.range(0.14, 0.34));
+      pushOrientedBox(girderThick, girderThick * 1.4, girderLen, p, q);
+    }
+
+    // Exposed fractured internal core reactor ribs
+    for (let i = 0; i < 3; i++) {
+      const oct = new THREE.OctahedronGeometry(Math.max(0.12, chunkRadius * rng.range(0.12, 0.2)), 0);
+      oct.scale(rng.range(0.8, 1.25), rng.range(0.7, 1.15), rng.range(0.8, 1.3));
+      oct.translate(
+        boxCenter.x + rng.range(-coreW * 0.2, coreW * 0.2),
+        boxCenter.y + rng.range(-coreH * 0.2, coreH * 0.2),
+        boxCenter.z + rng.range(-coreD * 0.22, coreD * 0.22),
+      );
+      parts.push(normalizeGeometry(oct));
+    }
+  } else {
+    // Peripheral section (bow, port, starboard, bridge, engines):
+    // inwardDir points from this chunk's COM back toward the ship's center (0,0,0)
+    const inwardDir = new THREE.Vector3(-com[0], -com[1], -com[2]).normalize();
+    const refUp = Math.abs(inwardDir.y) > 0.85 ? new THREE.Vector3(0, 0, 1) : new THREE.Vector3(0, 1, 0);
+    const tangentU = new THREE.Vector3().crossVectors(refUp, inwardDir).normalize();
+    const tangentV = new THREE.Vector3().crossVectors(inwardDir, tangentU).normalize();
+
+    const halfInward =
+      0.5 * (Math.abs(inwardDir.x) * size.x + Math.abs(inwardDir.y) * size.y + Math.abs(inwardDir.z) * size.z);
+    const halfU =
+      0.5 * (Math.abs(tangentU.x) * size.x + Math.abs(tangentU.y) * size.y + Math.abs(tangentU.z) * size.z);
+    const halfV =
+      0.5 * (Math.abs(tangentV.x) * size.x + Math.abs(tangentV.y) * size.y + Math.abs(tangentV.z) * size.z);
+
+    const basisMat = new THREE.Matrix4().makeBasis(tangentU, tangentV, inwardDir);
+    const baseQuat = new THREE.Quaternion().setFromRotationMatrix(basisMat);
+
+    // 2-3 overlapping jagged torn bulkhead plates seated strictly flush inside the sheared cross-section
+    const slabCount = chunkRadius > 2.2 ? 3 : 2;
+    for (let s = 0; s < slabCount; s++) {
+      const tilt = new THREE.Quaternion().setFromEuler(
+        new THREE.Euler(rng.range(-0.18, 0.18), rng.range(-0.18, 0.18), rng.range(0, Math.PI * 2)),
+      );
+      const q = baseQuat.clone().multiply(tilt);
+      const p = boxCenter
+        .clone()
+        .addScaledVector(inwardDir, halfInward * rng.range(0.28, 0.56))
+        .addScaledVector(tangentU, rng.range(-halfU * 0.18, halfU * 0.18))
+        .addScaledVector(tangentV, rng.range(-halfV * 0.18, halfV * 0.18));
+      pushJaggedSlab(
+        Math.max(0.14, halfU * rng.range(0.32, 0.54)),
+        Math.max(0.14, halfV * rng.range(0.32, 0.54)),
+        Math.max(0.08, halfInward * rng.range(0.12, 0.22)),
+        p,
+        q,
+      );
+    }
+
+    // 5-8 bent I-beam girders & torn interior deck stringers along the sheared rim
+    const girderCount = chunkRadius > 3.2 ? 8 : 5;
+    for (let g = 0; g < girderCount; g++) {
+      const bend = new THREE.Quaternion().setFromEuler(
+        new THREE.Euler(rng.range(-0.3, 0.3), rng.range(-0.3, 0.3), rng.range(-0.35, 0.35)),
+      );
+      const q = baseQuat.clone().multiply(bend);
+      const girderLen = Math.max(0.2, Math.min(chunkRadius * 0.62, halfInward * rng.range(0.36, 0.72)));
+      const girderW = Math.max(0.048, chunkRadius * rng.range(0.032, 0.062));
+      const p = boxCenter
+        .clone()
+        .addScaledVector(inwardDir, halfInward * rng.range(0.38, 0.76))
+        .addScaledVector(tangentU, rng.range(-halfU * 0.48, halfU * 0.48))
+        .addScaledVector(tangentV, rng.range(-halfV * 0.48, halfV * 0.48));
+      pushOrientedBox(girderW, girderW * 1.45, girderLen, p, q);
+    }
+
+    // 2-3 glowing molten conduit/slag nodes wedged inside the torn seam
+    const slagCount = chunkRadius > 2.5 ? 3 : 2;
+    for (let k = 0; k < slagCount; k++) {
+      const oct = new THREE.OctahedronGeometry(Math.max(0.09, chunkRadius * rng.range(0.08, 0.15)), 0);
+      oct.scale(rng.range(0.8, 1.25), rng.range(0.75, 1.15), rng.range(0.8, 1.25));
+      const p = boxCenter
+        .clone()
+        .addScaledVector(inwardDir, halfInward * rng.range(0.35, 0.62))
+        .addScaledVector(tangentU, rng.range(-halfU * 0.34, halfU * 0.34))
+        .addScaledVector(tangentV, rng.range(-halfV * 0.34, halfV * 0.34));
+      oct.translate(p.x, p.y, p.z);
+      parts.push(normalizeGeometry(oct));
+    }
+  }
+
+  const merged = mergeBucketOrDegenerate(parts);
+  applyTriplanarHullUVs(merged, tileScale * 1.45);
+  merged.computeBoundingSphere();
+  return merged;
+}
+
+function buildShipFractureSections(
+  factionId: FactionId,
+  hullId: HullId,
+): ShipSectionGeometry[] {
+  const parts = buildShipParts(factionId, hullId);
+
+  // Compute exact same scaleFactor as getGeometryBundle so sections align to the millimeter!
+  const targetRadius = HULLS[hullId].radius;
+  const preBox = new THREE.Box3();
+  const extendBox = (list: THREE.BufferGeometry[]) => {
+    for (const g of list) {
+      g.computeBoundingBox();
+      if (g.boundingBox) preBox.union(g.boundingBox);
+    }
+  };
+  extendBox(parts.primary);
+  extendBox(parts.secondary);
+  extendBox(parts.emissive);
+
+  const preSphere = new THREE.Sphere();
+  preBox.getBoundingSphere(preSphere);
+  const rawRadius = preSphere.radius || 1;
+  const scaleFactor = targetRadius / Math.max(0.01, rawRadius);
+  const tileScale = getTileScaleForKind(hullId);
+
+  // Normalize, scale, and apply exact triplanar UVs BEFORE splitting or COM shifting!
+  const prepareList = (list: THREE.BufferGeometry[], applyHullUv: boolean): THREE.BufferGeometry[] =>
+    list.map((raw) => {
+      const g = normalizeGeometry(raw);
+      g.scale(scaleFactor, scaleFactor, scaleFactor);
+      if (applyHullUv) {
+        applyTriplanarHullUVs(g, tileScale);
+      }
+      g.computeBoundingBox();
+      return g;
+    });
+
+  const scaledPrimary = prepareList(parts.primary, true);
+  const scaledSecondary = prepareList(parts.secondary, true);
+  const scaledEmissive = prepareList(parts.emissive, false);
+
+  const shipBox = new THREE.Box3();
+  for (const g of scaledPrimary) if (g.boundingBox) shipBox.union(g.boundingBox);
+  for (const g of scaledSecondary) if (g.boundingBox) shipBox.union(g.boundingBox);
+  for (const g of scaledEmissive) if (g.boundingBox) shipBox.union(g.boundingBox);
+
+  const shipCenter = new THREE.Vector3();
+  const shipSize = new THREE.Vector3();
+  shipBox.getCenter(shipCenter);
+  shipBox.getSize(shipSize);
+  const shipHalf = shipSize.clone().multiplyScalar(0.5);
+
+  const shipSeed =
+    (factionId === 'vaelori' ? 11 : factionId === 'ironclad' ? 29 : 53) * 31 +
+    hullId.length * 17 +
+    hullId.charCodeAt(0);
+
+  const sectionBuckets = new Map<
+    ShipSectionId,
+    {
+      primary: THREE.BufferGeometry[];
+      secondary: THREE.BufferGeometry[];
+      emissive: THREE.BufferGeometry[];
+    }
+  >();
+  for (const sec of ALL_SHIP_SECTIONS) {
+    sectionBuckets.set(sec, { primary: [], secondary: [], emissive: [] });
+  }
+
+  const maxSubdivEdge = Math.max(0.45, targetRadius * 0.25);
+  const partSize = new THREE.Vector3();
+  const partCenter = new THREE.Vector3();
+
+  const assignParts = (
+    list: THREE.BufferGeometry[],
+    channel: 'primary' | 'secondary' | 'emissive',
+  ) => {
+    for (const g of list) {
+      if (!g.boundingBox) g.computeBoundingBox();
+      const pb = g.boundingBox!;
+      pb.getSize(partSize);
+      pb.getCenter(partCenter);
+
+      const isSpanning =
+        partSize.x > shipSize.x * 0.44 ||
+        partSize.z > shipSize.z * 0.42 ||
+        partSize.y > shipSize.y * 0.54;
+
+      if (!isSpanning) {
+        const sec = classifyPointToSection(
+          partCenter.x,
+          partCenter.y,
+          partCenter.z,
+          shipCenter,
+          shipHalf,
+          shipSeed,
+        );
+        sectionBuckets.get(sec)![channel].push(g);
+      } else {
+        const dense = subdivideLargeTriangles(g, maxSubdivEdge, 2);
+        const splits = splitGeometryByTriangles(dense, (cx, cy, cz) =>
+          classifyPointToSection(cx, cy, cz, shipCenter, shipHalf, shipSeed),
+        );
+        if (dense !== g) {
+          dense.dispose();
+        }
+        g.dispose();
+        for (const [sec, subGeo] of splits.entries()) {
+          sectionBuckets.get(sec)![channel].push(subGeo);
+        }
+      }
+    }
+  };
+
+  assignParts(scaledPrimary, 'primary');
+  assignParts(scaledSecondary, 'secondary');
+  assignParts(scaledEmissive, 'emissive');
+
+  const countVerts = (sec: ShipSectionId): number => {
+    const b = sectionBuckets.get(sec)!;
+    let total = 0;
+    for (const g of b.primary) total += g.getAttribute('position')?.count ?? 0;
+    for (const g of b.secondary) total += g.getAttribute('position')?.count ?? 0;
+    for (const g of b.emissive) total += g.getAttribute('position')?.count ?? 0;
+    return total;
+  };
+
+  // Merge tiny stray fragments (< 18 verts) into their nearest populated neighbor section
+  for (const sec of ALL_SHIP_SECTIONS) {
+    const vc = countVerts(sec);
+    if (vc > 0 && vc < 18) {
+      const b = sectionBuckets.get(sec)!;
+      const myInfo = computeAreaWeightedCentroid([...b.primary, ...b.secondary, ...b.emissive]);
+      let bestTarget: ShipSectionId | null = null;
+      let bestDistSq = Infinity;
+      for (const other of ALL_SHIP_SECTIONS) {
+        if (other === sec || countVerts(other) < 18) continue;
+        const ob = sectionBuckets.get(other)!;
+        const oInfo = computeAreaWeightedCentroid([...ob.primary, ...ob.secondary, ...ob.emissive]);
+        const dSq =
+          (myInfo.com[0] - oInfo.com[0]) ** 2 +
+          (myInfo.com[1] - oInfo.com[1]) ** 2 +
+          (myInfo.com[2] - oInfo.com[2]) ** 2;
+        if (dSq < bestDistSq) {
+          bestDistSq = dSq;
+          bestTarget = other;
+        }
+      }
+      if (bestTarget) {
+        const tb = sectionBuckets.get(bestTarget)!;
+        tb.primary.push(...b.primary);
+        tb.secondary.push(...b.secondary);
+        tb.emissive.push(...b.emissive);
+        b.primary = [];
+        b.secondary = [];
+        b.emissive = [];
+      }
+    }
+  }
+
+  // Guarantee 4..6 distinct non-empty real 3D hull sections for EVERY ship!
+  for (let safety = 0; safety < 4; safety++) {
+    const populated = ALL_SHIP_SECTIONS.filter((sec) => countVerts(sec) > 0);
+    if (populated.length >= 4) break;
+
+    const unused = ALL_SHIP_SECTIONS.find((sec) => countVerts(sec) === 0);
+    if (!unused) break;
+
+    // Pick largest populated section to bisect along its longest axis
+    let largestSec = populated[0];
+    let largestVerts = -1;
+    for (const sec of populated) {
+      const v = countVerts(sec);
+      if (v > largestVerts) {
+        largestVerts = v;
+        largestSec = sec;
+      }
+    }
+    const lb = sectionBuckets.get(largestSec)!;
+    const secBox = new THREE.Box3();
+    for (const g of [...lb.primary, ...lb.secondary, ...lb.emissive]) {
+      g.computeBoundingBox();
+      if (g.boundingBox) secBox.union(g.boundingBox);
+    }
+    const secSize = new THREE.Vector3();
+    const secCenter = new THREE.Vector3();
+    secBox.getSize(secSize);
+    secBox.getCenter(secCenter);
+
+    const axis: 0 | 1 | 2 =
+      secSize.z >= secSize.x && secSize.z >= secSize.y
+        ? 2
+        : secSize.x >= secSize.y
+          ? 0
+          : 1;
+    const splitVal = axis === 0 ? secCenter.x : axis === 1 ? secCenter.y : secCenter.z;
+
+    const splitChannel = (list: THREE.BufferGeometry[]) => {
+      const stay: THREE.BufferGeometry[] = [];
+      const move: THREE.BufferGeometry[] = [];
+      for (const g of list) {
+        const dense = subdivideLargeTriangles(g, maxSubdivEdge * 0.75, 1);
+        const splits = splitGeometryByTriangles(dense, (cx, cy, cz) => {
+          const val = axis === 0 ? cx : axis === 1 ? cy : cz;
+          return val > splitVal ? unused : largestSec;
+        });
+        if (dense !== g) dense.dispose();
+        g.dispose();
+        const sStay = splits.get(largestSec);
+        const sMove = splits.get(unused);
+        if (sStay) stay.push(sStay);
+        if (sMove) move.push(sMove);
+      }
+      return { stay, move };
+    };
+
+    const sp = splitChannel(lb.primary);
+    const ss = splitChannel(lb.secondary);
+    const se = splitChannel(lb.emissive);
+    lb.primary = sp.stay;
+    lb.secondary = ss.stay;
+    lb.emissive = se.stay;
+    const ub = sectionBuckets.get(unused)!;
+    ub.primary.push(...sp.move);
+    ub.secondary.push(...ss.move);
+    ub.emissive.push(...se.move);
+  }
+
+  // Finalize each non-empty section: compute COM, shift vertices to COM=(0,0,0), build molten fracture cap
+  const rawSections: {
+    sectionId: ShipSectionId;
+    com: [number, number, number];
+    area: number;
+    geometry: THREE.BufferGeometry;
+    chunkBox: THREE.Box3;
+    radius: number;
+  }[] = [];
+
+  let maxArea = 0.001;
+  for (const sec of ALL_SHIP_SECTIONS) {
+    const b = sectionBuckets.get(sec)!;
+    if (b.primary.length === 0 && b.secondary.length === 0 && b.emissive.length === 0) {
+      continue;
+    }
+
+    const allGeos = [...b.primary, ...b.secondary, ...b.emissive];
+    const { com, area } = computeAreaWeightedCentroid(allGeos);
+
+    for (const g of allGeos) {
+      g.translate(-com[0], -com[1], -com[2]);
+    }
+
+    const pMerged = mergeBucketOrDegenerate(b.primary);
+    const sMerged = mergeBucketOrDegenerate(b.secondary);
+    const eMerged = mergeBucketOrDegenerate(b.emissive);
+
+    const chunkGeo = mergeGeometries([pMerged, sMerged, eMerged], true);
+    pMerged.dispose();
+    sMerged.dispose();
+    eMerged.dispose();
+
+    if (!chunkGeo) continue;
+    chunkGeo.computeBoundingBox();
+    chunkGeo.computeBoundingSphere();
+
+    const chunkBox = chunkGeo.boundingBox
+      ? chunkGeo.boundingBox.clone()
+      : new THREE.Box3(new THREE.Vector3(-0.5, -0.5, -0.5), new THREE.Vector3(0.5, 0.5, 0.5));
+    const radius = Math.max(0.25, chunkGeo.boundingSphere?.radius ?? targetRadius * 0.35);
+
+    const effectiveArea = area * (sec === 'core' ? 1.25 : 1.0);
+    if (effectiveArea > maxArea) maxArea = effectiveArea;
+
+    rawSections.push({
+      sectionId: sec,
+      com,
+      area: effectiveArea,
+      geometry: chunkGeo,
+      chunkBox,
+      radius,
+    });
+  }
+
+  return rawSections.map((entry, idx) => {
+    const massWeight = Math.max(0.14, Math.min(1.0, entry.area / maxArea));
+    const fractureCapGeometry = buildFractureCapGeometry(
+      entry.chunkBox,
+      entry.com,
+      entry.radius,
+      entry.sectionId,
+      tileScale,
+      shipSeed * 97 + idx * 131,
+    );
+    return {
+      sectionId: entry.sectionId,
+      com: entry.com,
+      radius: entry.radius,
+      geometry: entry.geometry,
+      fractureCapGeometry,
+      massWeight,
+    };
+  });
+}
+
+/**
+ * Converts a MeshBasicMaterial shield bubble into a transparent-interior Fresnel rim
+ * with a subtle hexagonal lattice ONLY along the grazing silhouette edge (interior alpha <= 0.025).
+ */
+function applyFresnelShieldShader(mat: THREE.MeshBasicMaterial): void {
+  mat.onBeforeCompile = (shader) => {
+    shader.vertexShader = shader.vertexShader
+      .replace(
+        '#include <common>',
+        `#include <common>
+        varying vec3 vShieldNormal;
+        varying vec3 vShieldViewDir;
+        varying vec2 vShieldUv;`,
+      )
+      .replace(
+        '#include <begin_vertex>',
+        `#include <begin_vertex>
+        vShieldUv = uv;
+        vShieldNormal = normalize(normalMatrix * normal);
+        vec4 shieldMvPos = modelViewMatrix * vec4(transformed, 1.0);
+        vShieldViewDir = normalize(-shieldMvPos.xyz);`,
+      );
+
+    shader.fragmentShader = shader.fragmentShader
+      .replace(
+        '#include <common>',
+        `#include <common>
+        varying vec3 vShieldNormal;
+        varying vec3 vShieldViewDir;
+        varying vec2 vShieldUv;`,
+      )
+      .replace(
+        '#include <alphamap_fragment>',
+        `#include <alphamap_fragment>
+        float shieldNdv = clamp(abs(dot(normalize(vShieldNormal), normalize(vShieldViewDir))), 0.0, 1.0);
+        float shieldRim = pow(1.0 - shieldNdv, 3.0);
+        vec2 hexUv = vShieldUv * vec2(26.0, 13.0);
+        vec2 hexR = vec2(1.0, 1.73205);
+        vec2 hexH = hexR * 0.5;
+        vec2 hexA = mod(hexUv, hexR) - hexH;
+        vec2 hexB = mod(hexUv - hexH, hexR) - hexH;
+        vec2 hexGv = dot(hexA, hexA) < dot(hexB, hexB) ? hexA : hexB;
+        float hexEdge = max(abs(hexGv.x), dot(abs(hexGv), normalize(hexR)));
+        float hexLine = smoothstep(0.43, 0.49, hexEdge);
+        float shieldMask = 0.02 + shieldRim * (0.44 + 0.56 * hexLine);
+        diffuseColor.a *= clamp(shieldMask, 0.0, 0.8);
+        diffuseColor.rgb *= (0.45 + 0.55 * shieldRim + 0.35 * hexLine * shieldRim);`,
+      );
+  };
+  mat.customProgramCacheKey = () => 'fresnel_hex_shield_bubble_v2';
+}
+
 export class ShipGeometryFactory {
   private readonly geometryCache = new Map<string, ShipGeometryBundle>();
+  private readonly fractureSectionCache = new Map<string, ShipSectionGeometry[]>();
   private readonly materialCache = new Map<string, ShipMaterialSet>();
   private readonly hullTextureCache = new Map<FactionId, HullPbrTextureSet>();
   private readonly thrusterOuterMatCache = new Map<FactionId, THREE.MeshBasicMaterial>();
+  private moltenTextures: MoltenTexturePack | null = null;
+  private moltenFractureMaterial: THREE.MeshStandardMaterial | null = null;
   private readonly shieldGeometry: THREE.SphereGeometry;
   private readonly thrusterPlumeGeometry: THREE.BufferGeometry;
   private readonly thrusterPlumeTexture: THREE.CanvasTexture;
@@ -1912,7 +3012,9 @@ export class ShipGeometryFactory {
       blending: THREE.AdditiveBlending,
       depthWrite: false,
       side: THREE.FrontSide,
+      toneMapped: true,
     });
+    applyFresnelShieldShader(shield);
 
     const set: ShipMaterialSet = {
       primary,
@@ -2014,6 +3116,7 @@ export class ShipGeometryFactory {
 
     // Subtle shield dome for visual shield-hit shimmer (cloned per ship so opacity updates independently)
     const shieldMat = mats.shield.clone();
+    applyFresnelShieldShader(shieldMat);
     const shieldMesh = new THREE.Mesh(this.shieldGeometry, shieldMat);
     shieldMesh.name = 'shield_bubble';
     shieldMesh.scale.setScalar(bundle.boundingRadius);
@@ -2098,6 +3201,55 @@ export class ShipGeometryFactory {
     return mesh;
   }
 
+  /**
+   * Returns cached anatomical 3D structural hull sections (`bow`, `core`, `port`, `starboard`, `bridge`, `engines`)
+   * with vertices shifted to each section's real Center of Mass (`com`) and glowing internal fracture bulkhead caps!
+   */
+  public getFractureSections(factionId: FactionId, hullId: HullId): ShipSectionGeometry[] {
+    const key = `${factionId}:${hullId}`;
+    const existing = this.fractureSectionCache.get(key);
+    if (existing) {
+      return existing;
+    }
+
+    const sections = buildShipFractureSections(factionId, hullId);
+    this.fractureSectionCache.set(key, sections);
+    return sections;
+  }
+
+  /**
+   * Shared PBR material for glowing exposed interior fracture bulkheads & bent girders.
+   */
+  public getMoltenFractureMaterial(): THREE.MeshStandardMaterial {
+    if (this.moltenFractureMaterial) {
+      return this.moltenFractureMaterial;
+    }
+    if (!this.moltenTextures) {
+      this.moltenTextures = createMoltenFractureTextures();
+    }
+    this.moltenFractureMaterial = new THREE.MeshStandardMaterial({
+      color: new THREE.Color('#231e22'),
+      map: this.moltenTextures.albedo,
+      bumpMap: this.moltenTextures.bump,
+      bumpScale: 0.26,
+      roughness: 0.54,
+      metalness: 0.68,
+      emissive: new THREE.Color('#ff7a1a'),
+      emissiveMap: this.moltenTextures.emissive,
+      emissiveIntensity: 1.95,
+      toneMapped: true,
+    });
+    return this.moltenFractureMaterial;
+  }
+
+  /**
+   * Returns a lightweight cloned molten fracture material sharing the cached GPU textures
+   * so individual tumbling hulks can smoothly animate blackbody cooling independently.
+   */
+  public createCoolingFractureMaterial(): THREE.MeshStandardMaterial {
+    return this.getMoltenFractureMaterial().clone();
+  }
+
   public dispose(): void {
     for (const bundle of this.geometryCache.values()) {
       bundle.mergedInstanced.dispose();
@@ -2106,6 +3258,25 @@ export class ShipGeometryFactory {
       bundle.emissive.dispose();
     }
     this.geometryCache.clear();
+
+    for (const sections of this.fractureSectionCache.values()) {
+      for (const sec of sections) {
+        sec.geometry.dispose();
+        sec.fractureCapGeometry.dispose();
+      }
+    }
+    this.fractureSectionCache.clear();
+
+    if (this.moltenFractureMaterial) {
+      this.moltenFractureMaterial.dispose();
+      this.moltenFractureMaterial = null;
+    }
+    if (this.moltenTextures) {
+      this.moltenTextures.albedo.dispose();
+      this.moltenTextures.bump.dispose();
+      this.moltenTextures.emissive.dispose();
+      this.moltenTextures = null;
+    }
 
     for (const set of this.materialCache.values()) {
       set.primary.dispose();

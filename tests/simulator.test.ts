@@ -567,4 +567,69 @@ describe('simulateBattle — determinism, invariants, pacing, and hard counters'
     // Strikers & drones must weave across a dramatic 3D vertical envelope (span >= 65 units)
     expect(maxAgileY - minAgileY).toBeGreaterThanOrEqual(65);
   });
+
+  it('records deterministic localized HullHitRecords with normalized vectors, multi-section strikes, and killing-blow zero-G momentum', () => {
+    const setup = SKIRMISH_PRESETS[1].setup; // Heavy capital & striker clash
+    const logA = simulateBattle(setup);
+    const logB = simulateBattle(setup);
+
+    expect(logA.hullHits).toBeDefined();
+    expect(logA.hullHits).toEqual(logB.hullHits);
+
+    const hits = logA.hullHits!;
+    expect(hits.length).toBeGreaterThan(30);
+
+    const validSections = new Set(['bow', 'core', 'port', 'starboard', 'bridge', 'engines']);
+    const observedSections = new Set<string>();
+    const hitsPerEntity = new Map<string, number>();
+    const killingBlowByEntity = new Map<string, (typeof hits)[number]>();
+
+    for (const hit of hits) {
+      expect(hit.time).toBeGreaterThanOrEqual(0);
+      expect(hit.time).toBeLessThanOrEqual(logA.duration + 0.01);
+      expect(hit.damage).toBeGreaterThan(0);
+      expect(validSections.has(hit.section)).toBe(true);
+      observedSections.add(hit.section);
+
+      const nLen = Math.hypot(hit.localNormal[0], hit.localNormal[1], hit.localNormal[2]);
+      expect(nLen).toBeCloseTo(1, 2);
+
+      const dirLen = Math.hypot(
+        hit.impactDirWorld[0],
+        hit.impactDirWorld[1],
+        hit.impactDirWorld[2],
+      );
+      expect(dirLen).toBeCloseTo(1, 2);
+
+      expect(hit.overkillRatio).toBeGreaterThanOrEqual(0);
+
+      hitsPerEntity.set(hit.entityId, (hitsPerEntity.get(hit.entityId) ?? 0) + 1);
+
+      if (hit.isKillingBlow) {
+        expect(hit.shieldAbsorbed).toBe(false);
+        expect(hit.targetVelocity).toBeDefined();
+        expect(hit.targetVelocity!.length).toBe(3);
+        expect(hit.targetVelocity!.every((v) => Number.isFinite(v))).toBe(true);
+        expect(hit.targetAngularVel).toBeDefined();
+        expect(hit.targetAngularVel!.length).toBe(3);
+        expect(hit.targetAngularVel!.every((v) => Number.isFinite(v))).toBe(true);
+        killingBlowByEntity.set(hit.entityId, hit);
+      }
+    }
+
+    // Combat impacts must span multiple distinct structural ship sections
+    expect(observedSections.size).toBeGreaterThanOrEqual(4);
+
+    // Every destroyed hero (non-drone) ship must have an exact killing-blow record with velocity
+    const destroyedHeroes = logA.entities.filter((e) => !e.isDrone && e.deathTime !== null);
+    expect(destroyedHeroes.length).toBeGreaterThan(0);
+    for (const hero of destroyedHeroes) {
+      const kb = killingBlowByEntity.get(hero.id);
+      expect(kb).toBeDefined();
+      expect(kb!.time).toBeCloseTo(hero.deathTime!, 2);
+      expect(kb!.targetVelocity).toBeDefined();
+      expect(kb!.targetAngularVel).toBeDefined();
+      expect(hitsPerEntity.get(hero.id)!).toBeLessThanOrEqual(45);
+    }
+  });
 });

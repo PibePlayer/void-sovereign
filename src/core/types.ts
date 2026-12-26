@@ -346,6 +346,40 @@ export interface BattleStatsSummary {
   mvpKills: number;
 }
 
+export type ShipSectionId =
+  | 'bow'
+  | 'core'
+  | 'port'
+  | 'starboard'
+  | 'bridge'
+  | 'engines';
+
+export interface HullHitRecord {
+  id: string;
+  time: number;
+  entityId: string;
+  attackerId?: string;
+  weaponId: WeaponId;
+  damage: number;
+  shieldAbsorbed: boolean;
+  /** Exact 3D hit coordinate in target ship's local space (+Z nose, +Y dorsal, +X port/starboard) */
+  localPos: [number, number, number];
+  /** Outward surface normal in target ship's local space */
+  localNormal: [number, number, number];
+  /** Normalized incoming impact direction in world space (from attacker -> target) */
+  impactDirWorld: [number, number, number];
+  /** Structural hull section struck */
+  section: ShipSectionId;
+  /** True if this exact hit destroyed the ship */
+  isKillingBlow: boolean;
+  /** Excess damage / maxHp ratio on killing blow (drives breakup violence & secondary reactor rupture!) */
+  overkillRatio: number;
+  /** Target linear velocity at impact moment (for real zero-G momentum inheritance on fracture!) */
+  targetVelocity?: [number, number, number];
+  /** Target angular velocity [wx, wy, wz] rad/s at impact moment */
+  targetAngularVel?: [number, number, number];
+}
+
 export interface BattleLog {
   id: string;
   seed: number;
@@ -356,6 +390,7 @@ export interface BattleLog {
   entities: BattleEntityMeta[];
   snapshots: BattleSnapshot[];
   events: BattleEvent[];
+  hullHits?: HullHitRecord[];
   summary: BattleStatsSummary;
 }
 

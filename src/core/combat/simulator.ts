@@ -13,8 +13,10 @@ import {
   EntityFrameState,
   FleetUnitStack,
   HullClassTag,
+  HullHitRecord,
   HullId,
   ShipBlueprint,
+  ShipSectionId,
   SideBattleStats,
   WeaponId,
 } from '../types';
@@ -113,10 +115,26 @@ interface SimEntity {
   droneLaunchEventEmitted: boolean;
   totalPlannedDrones: number;
   droneShotCounter: number;
+  sectionDamage: Record<ShipSectionId, number>;
+  hullHitCount: number;
+  shieldHitCount: number;
+  armorHitCount: number;
+  lastRecordedHitTime: number;
+  angVelX: number;
+  angVelY: number;
+  angVelZ: number;
 }
 
 function round2(n: number): number {
   return Math.round(n * 100) / 100;
+}
+
+function round3(n: number): number {
+  return Math.round(n * 1000) / 1000;
+}
+
+function round4(n: number): number {
+  return Math.round(n * 10000) / 10000;
 }
 
 function clamp(v: number, min: number, max: number): number {
@@ -128,6 +146,240 @@ function distSq(a: Vec3, b: Vec3): number {
   const dy = a.y - b.y;
   const dz = a.z - b.z;
   return dx * dx + dy * dy + dz * dz;
+}
+
+function createEmptySectionDamage(): Record<ShipSectionId, number> {
+  return {
+    bow: 0,
+    core: 0,
+    port: 0,
+    starboard: 0,
+    bridge: 0,
+    engines: 0,
+  };
+}
+
+/**
+ * Rotates world-space vector (vx, vy, vz) into an entity's local frame using conjugate(q).
+ */
+function rotateByConjugateQuat(
+  qx: number,
+  qy: number,
+  qz: number,
+  qw: number,
+  vx: number,
+  vy: number,
+  vz: number,
+): [number, number, number] {
+  const cx = -qx;
+  const cy = -qy;
+  const cz = -qz;
+  const cw = qw;
+  const tx = 2 * (cy * vz - cz * vy);
+  const ty = 2 * (cz * vx - cx * vz);
+  const tz = 2 * (cx * vy - cy * vx);
+  return [
+    vx + cw * tx + (cy * tz - cz * ty),
+    vy + cw * ty + (cz * tx - cx * tz),
+    vz + cw * tz + (cx * ty - cy * tx),
+  ];
+}
+
+/**
+ * Computes local-frame angular velocity [pitchRate, yawRate, rollRate] (rad/s)
+ * from previous and current unit quaternions over step dt.
+ */
+function computeLocalAngularVelocity(
+  pqx: number,
+  pqy: number,
+  pqz: number,
+  pqw: number,
+  qx: number,
+  qy: number,
+  qz: number,
+  qw: number,
+  dt: number,
+): [number, number, number] {
+  // dq = conjugate(prevQ) * q
+  let dqx = -pqx * qw + pqw * qx - pqy * qz + pqz * qy;
+  let dqy = -pqy * qw + pqw * qy - pqz * qx + pqx * qz;
+  let dqz = -pqz * qw + pqw * qz - pqx * qy + pqy * qx;
+  let dqw = pqw * qw + pqx * qx + pqy * qy + pqz * qz;
+  if (dqw < 0) {
+    dqx = -dqx;
+    dqy = -dqy;
+    dqz = -dqz;
+    dqw = -dqw;
+  }
+  const sinHalf = Math.hypot(dqx, dqy, dqz);
+  if (sinHalf < 1e-6 || dt <= 1e-6) {
+    return [0, 0, 0];
+  }
+  const angle = 2 * Math.atan2(sinHalf, clamp(dqw, -1, 1));
+  const scale = angle / (sinHalf * dt);
+  return [dqx * scale, dqy * scale, dqz * scale];
+}
+
+/**
+ * Oriented 3D hull ellipsoid half-extents (rx, ry, rz) in local ship coordinates:
+ * +Z nose (elongated), +Y dorsal (sleeker), +X port/starboard (wider for wings/factories).
+ */
+function getHullEllipsoidExtents(hullId: HullId, radius: number): [number, number, number] {
+  const r = Math.max(0.5, radius);
+  switch (hullId) {
+    case 'factory':
+      return [r * 0.92, r * 0.56, r * 1.08];
+    case 'striker':
+      return [r * 0.86, r * 0.36, r * 1.16];
+    case 'gunship':
+      return [r * 0.8, r * 0.42, r * 1.15];
+    case 'artillery':
+      return [r * 0.62, r * 0.42, r * 1.28];
+    case 'dreadnaught':
+      return [r * 0.74, r * 0.46, r * 1.24];
+    case 'battleship':
+      return [r * 0.72, r * 0.45, r * 1.2];
+    case 'cruiser':
+    default:
+      return [r * 0.72, r * 0.44, r * 1.18];
+  }
+}
+
+function classifyShipSection(nx: number, ny: number, nz: number): ShipSectionId {
+  if (nz > 0.36) return 'bow';
+  if (nz < -0.36) return 'engines';
+  if (ny > 0.42) return 'bridge';
+  if (nx < -0.28) return 'port';
+  if (nx > 0.28) return 'starboard';
+  return 'core';
+}
+
+interface HullImpactGeometry {
+  localPos: [number, number, number];
+  localNormal: [number, number, number];
+  impactDirWorld: [number, number, number];
+  section: ShipSectionId;
+}
+
+/**
+ * Computes exact incoming impact direction, ellipsoid surface intersection in target local frame,
+ * outward surface normal, and struck hull section.
+ */
+function computeHullImpactGeometry(
+  attacker: SimEntity,
+  target: SimEntity,
+  weaponId: WeaponId,
+  impactRng: Mulberry32,
+): HullImpactGeometry {
+  let dx = target.x - attacker.x;
+  let dy = target.y - attacker.y;
+  let dz = target.z - attacker.z;
+  let len = Math.hypot(dx, dy, dz);
+  if (len < 1e-4) {
+    dx = -target.fx;
+    dy = -target.fy;
+    dz = -target.fz;
+    len = Math.hypot(dx, dy, dz) || 1;
+  }
+  let ix = dx / len;
+  let iy = dy / len;
+  let iz = dz / len;
+
+  // Slight physical weapon spread for flak bursts and sweeping beams
+  if (weaponId === 'flak_battery' || weaponId === 'beam_lance') {
+    const spread = weaponId === 'flak_battery' ? 0.18 : 0.07;
+    ix += impactRng.range(-spread, spread);
+    iy += impactRng.range(-spread, spread);
+    iz += impactRng.range(-spread, spread);
+    const sLen = Math.hypot(ix, iy, iz) || 1;
+    ix /= sLen;
+    iy /= sLen;
+    iz /= sLen;
+  }
+
+  // Incoming ray origin direction in target local frame (-impactDirWorld rotated by conjugate(quat))
+  const [ux, uy, uz] = rotateByConjugateQuat(
+    target.qx,
+    target.qy,
+    target.qz,
+    target.qw,
+    -ix,
+    -iy,
+    -iz,
+  );
+
+  const [rx, ry, rz] = getHullEllipsoidExtents(target.meta.hullId, target.meta.radius);
+
+  // Transform incoming ray direction into normalized ellipsoid space (unit sphere)
+  const sux = ux / rx;
+  const suy = uy / ry;
+  const suz = uz / rz;
+  const suLen = Math.hypot(sux, suy, suz) || 1;
+  const nuX = sux / suLen;
+  const nuY = suy / suLen;
+  const nuZ = suz / suLen;
+
+  // Orthonormal tangent basis (t1, t2) perpendicular to nu on the unit sphere
+  let refX = 0;
+  let refY = 1;
+  let refZ = 0;
+  if (Math.abs(nuY) > 0.92) {
+    refX = 1;
+    refY = 0;
+    refZ = 0;
+  }
+  let t1x = refY * nuZ - refZ * nuY;
+  let t1y = refZ * nuX - refX * nuZ;
+  let t1z = refX * nuY - refY * nuX;
+  const t1Len = Math.hypot(t1x, t1y, t1z) || 1;
+  t1x /= t1Len;
+  t1y /= t1Len;
+  t1z /= t1Len;
+
+  const t2x = nuY * t1z - nuZ * t1y;
+  const t2y = nuZ * t1x - nuX * t1z;
+  const t2z = nuX * t1y - nuY * t1x;
+
+  // Deterministic lateral impact scatter across the target's exposed hull silhouette
+  const maxScatter =
+    weaponId === 'flak_battery'
+      ? 0.72
+      : weaponId === 'beam_lance' || weaponId === 'rail_artillery'
+        ? 0.48
+        : 0.6;
+  const scatterR = Math.sqrt(impactRng.next()) * maxScatter;
+  const scatterAng = impactRng.range(0, Math.PI * 2);
+  const a1 = Math.cos(scatterAng) * scatterR;
+  const a2 = Math.sin(scatterAng) * scatterR;
+  const frontDepth = Math.sqrt(Math.max(0.04, 1 - a1 * a1 - a2 * a2));
+
+  // Exact point on unit sphere facing the incoming ray
+  const px = nuX * frontDepth + t1x * a1 + t2x * a2;
+  const py = nuY * frontDepth + t1y * a1 + t2y * a2;
+  const pz = nuZ * frontDepth + t1z * a1 + t2z * a2;
+
+  // Map back to local ellipsoid surface
+  const localX = px * rx;
+  const localY = py * ry;
+  const localZ = pz * rz;
+
+  // Exact outward ellipsoid surface normal: normalize(px / rx, py / ry, pz / rz)
+  let gnx = px / rx;
+  let gny = py / ry;
+  let gnz = pz / rz;
+  const gnLen = Math.hypot(gnx, gny, gnz) || 1;
+  gnx /= gnLen;
+  gny /= gnLen;
+  gnz /= gnLen;
+
+  const section = classifyShipSection(px, py, pz);
+
+  return {
+    localPos: [round3(localX), round3(localY), round3(localZ)],
+    localNormal: [round4(gnx), round4(gny), round4(gnz)],
+    impactDirWorld: [round4(ix), round4(iy), round4(iz)],
+    section,
+  };
 }
 
 /**
@@ -588,6 +840,14 @@ function spawnFleetEntities(
         droneLaunchEventEmitted: false,
         totalPlannedDrones: 0,
         droneShotCounter: 0,
+        sectionDamage: createEmptySectionDamage(),
+        hullHitCount: 0,
+        shieldHitCount: 0,
+        armorHitCount: 0,
+        lastRecordedHitTime: -999,
+        angVelX: 0,
+        angVelY: 0,
+        angVelZ: 0,
       };
 
       entities.push(entity);
@@ -776,10 +1036,13 @@ function getPreferredRange(entity: SimEntity): number {
 
 export function simulateBattle(setup: BattleSetup): BattleLog {
   const rng = new Mulberry32(setup.seed);
+  const impactRng = new Mulberry32((setup.seed ^ 0x9e3779b9) >>> 0);
   const entities: SimEntity[] = [];
   const events: BattleEvent[] = [];
   const snapshots: BattleSnapshot[] = [];
+  const hullHits: HullHitRecord[] = [];
   let eventSeq = 0;
+  let hitSeq = 0;
 
   const pushEvent = (
     time: number,
@@ -925,6 +1188,10 @@ export function simulateBattle(setup: BattleSetup): BattleLog {
       }
     }
 
+    // Capture pre-hit armor/shield pools for overkill & shield-collapse detection
+    const hpBefore = target.hp;
+    const shieldBefore = target.shield;
+
     // Shield absorption & shield penetration
     const hpDirect = dmg * weapon.shieldPenetration;
     let shieldPoolDmg = dmg - hpDirect;
@@ -954,6 +1221,81 @@ export function simulateBattle(setup: BattleSetup): BattleLog {
     target.hp -= hullDmg;
     totalApplied += actualHullDmg;
 
+    const isKillingBlow = target.hp <= 0;
+    const wasShieldCollapse = shieldBefore > 0 && target.shield <= 0;
+    const hitShieldAbsorbed =
+      shieldAbsorbed > 0 && !wasShieldCollapse && !isKillingBlow && shieldAbsorbed > hullDmg;
+
+    // Localized 3D ellipsoid impact geometry & structural section stress
+    const impact = computeHullImpactGeometry(attacker, target, weaponId, impactRng);
+    if (actualHullDmg > 0) {
+      target.sectionDamage[impact.section] += actualHullDmg;
+    }
+
+    // Record HullHitRecord:
+    // - Always record killing blows on all ships (including drones)
+    // - For non-drones: always record shield collapses + up to ~40 meaningful armor/shield strikes
+    let shouldRecordHit = isKillingBlow;
+    if (!shouldRecordHit && !target.meta.isDrone) {
+      if (wasShieldCollapse) {
+        shouldRecordHit = true;
+      } else if (target.hullHitCount < 40) {
+        const withinBucket = hitShieldAbsorbed
+          ? target.shieldHitCount < 14
+          : target.armorHitCount < 28;
+        if (withinBucket) {
+          const totalHitDmg = shieldAbsorbed + hullDmg;
+          const isSignificant =
+            totalHitDmg >= target.meta.maxHp * 0.025 ||
+            weaponId === 'heavy_torpedo' ||
+            weaponId === 'rail_artillery' ||
+            weaponId === 'beam_lance';
+          if (isSignificant || time - target.lastRecordedHitTime >= 0.4) {
+            shouldRecordHit = true;
+          }
+        }
+      }
+    }
+
+    if (shouldRecordHit) {
+      target.hullHitCount++;
+      if (hitShieldAbsorbed) {
+        target.shieldHitCount++;
+      } else {
+        target.armorHitCount++;
+      }
+      target.lastRecordedHitTime = time;
+
+      const overkillRatio = isKillingBlow
+        ? round4(Math.max(0, (hullDmg - hpBefore) / Math.max(1, target.meta.maxHp)))
+        : 0;
+
+      const hitRecord: HullHitRecord = {
+        id: `hit-${++hitSeq}`,
+        time: round2(time),
+        entityId: target.meta.id,
+        attackerId: attacker.meta.id,
+        weaponId,
+        damage: round2(shieldAbsorbed + hullDmg),
+        shieldAbsorbed: hitShieldAbsorbed,
+        localPos: impact.localPos,
+        localNormal: impact.localNormal,
+        impactDirWorld: impact.impactDirWorld,
+        section: impact.section,
+        isKillingBlow,
+        overkillRatio,
+      };
+      if (isKillingBlow) {
+        hitRecord.targetVelocity = [round2(target.vx), round2(target.vy), round2(target.vz)];
+        hitRecord.targetAngularVel = [
+          round4(target.angVelX),
+          round4(target.angVelY),
+          round4(target.angVelZ),
+        ];
+      }
+      hullHits.push(hitRecord);
+    }
+
     target.lastDamagedTime = time;
     attacker.meta.totalDamageDealt = round2(attacker.meta.totalDamageDealt + totalApplied);
 
@@ -973,7 +1315,7 @@ export function simulateBattle(setup: BattleSetup): BattleLog {
       });
     }
 
-    if (target.hp <= 0) {
+    if (isKillingBlow) {
       const wasHacked = target.hacked;
       target.hp = 0;
       target.shield = 0;
@@ -1114,6 +1456,14 @@ export function simulateBattle(setup: BattleSetup): BattleLog {
         droneLaunchEventEmitted: true,
         totalPlannedDrones: 0,
         droneShotCounter: 0,
+        sectionDamage: createEmptySectionDamage(),
+        hullHitCount: 0,
+        shieldHitCount: 0,
+        armorHitCount: 0,
+        lastRecordedHitTime: -999,
+        angVelX: 0,
+        angVelY: 0,
+        angVelZ: 0,
       };
 
       entities.push(drone);
@@ -1494,6 +1844,21 @@ export function simulateBattle(setup: BattleSetup): BattleLog {
           desiredZ += sepZ;
         }
 
+        // Per-section structural damage effects:
+        // Heavy 'engines' armor damage (> 30% maxHp) reduces thrust up to 35% and causes intermittent yaw wobble
+        const engineDmgRatio = e.sectionDamage.engines / Math.max(1, e.meta.maxHp);
+        const engSeverity =
+          engineDmgRatio > 0.3 ? clamp((engineDmgRatio - 0.3) / 0.35, 0, 1) : 0;
+        if (engSeverity > 0) {
+          const yawWobble =
+            Math.sin(currentTime * 3.7 + e.orbitPhase) *
+            Math.sin(currentTime * 1.3 + e.index * 0.7) *
+            0.26 *
+            engSeverity;
+          desiredX += -e.fz * yawWobble;
+          desiredZ += e.fx * yawWobble;
+        }
+
         // Soft arena containment
         if (Math.abs(e.x) > 250) desiredX -= Math.sign(e.x) * 0.6;
         if (Math.abs(e.y) > 78) desiredY -= Math.sign(e.y) * 0.6;
@@ -1521,6 +1886,9 @@ export function simulateBattle(setup: BattleSetup): BattleLog {
 
         // Integrate velocity and position
         let speedMult = e.hacked ? 0.65 : 1.0;
+        if (engSeverity > 0) {
+          speedMult *= 1 - 0.35 * engSeverity;
+        }
         if (isCrippled) {
           speedMult *= 1 - 0.45 * crippleProgress;
         }
@@ -1554,6 +1922,13 @@ export function simulateBattle(setup: BattleSetup): BattleLog {
         const latDelta = (e.fx - prevFx) * lx + (e.fy - prevFy) * ly + (e.fz - prevFz) * lz;
         const latRate = latDelta / SIM_TICK_DT;
 
+        // Heavy asymmetric port vs starboard armor damage induces roll bias toward crippled wing
+        const portDmgRatio = e.sectionDamage.port / Math.max(1, e.meta.maxHp);
+        const stbdDmgRatio = e.sectionDamage.starboard / Math.max(1, e.meta.maxHp);
+        const wingAsym = stbdDmgRatio - portDmgRatio;
+        const wingRollBias =
+          Math.abs(wingAsym) > 0.06 ? clamp(-wingAsym * 0.85, -0.45, 0.45) : 0;
+
         if (isCrippled) {
           // Dramatic slow hull roll list for dying Cruisers / Battleships / Dreadnaughts / Factories
           const maxListDeg =
@@ -1564,7 +1939,10 @@ export function simulateBattle(setup: BattleSetup): BattleLog {
                 : 52;
           const maxListRad = (maxListDeg * Math.PI) / 180;
           const shudder = Math.sin(currentTime * 6.0 + e.orbitPhase) * 0.045;
-          const targetRoll = e.listSign * maxListRad * (0.25 + 0.75 * crippleProgress) + shudder;
+          const effectiveListSign =
+            Math.abs(wingAsym) > 0.1 ? (wingAsym > 0 ? -1 : 1) : e.listSign;
+          const targetRoll =
+            effectiveListSign * maxListRad * (0.25 + 0.75 * crippleProgress) + shudder;
           e.rollRad += (targetRoll - e.rollRad) * 0.24;
         } else if (e.evasiveRollTimer > 0 && isAgile) {
           // Active evasive barrel-roll (Strikers: 360° smooth roll; Drones: snappy ±58° bank jink)
@@ -1582,26 +1960,44 @@ export function simulateBattle(setup: BattleSetup): BattleLog {
           }
         } else if (isAgile) {
           // Fighters & drones visibly bank up to ±58° (1.0123 rad) into turns
-          const targetRoll = clamp(-latRate * 1.65, -1.0123, 1.0123);
+          const targetRoll = clamp(-latRate * 1.65 + wingRollBias, -1.0123, 1.0123);
           e.rollRad += (targetRoll - e.rollRad) * 0.44;
         } else if (isGunship) {
           // Gunships bank dynamically up to ±44° (0.768 rad)
-          const targetRoll = clamp(-latRate * 1.4, -0.768, 0.768);
+          const targetRoll = clamp(-latRate * 1.4 + wingRollBias, -0.768, 0.768);
           e.rollRad += (targetRoll - e.rollRad) * 0.36;
         } else if (e.meta.hullId === 'cruiser' || e.meta.hullId === 'artillery') {
-          const targetRoll = clamp(-latRate * 0.9, -0.244, 0.244);
+          const targetRoll = clamp(-latRate * 0.9 + wingRollBias, -0.52, 0.52);
           e.rollRad += (targetRoll - e.rollRad) * 0.22;
         } else {
-          // Healthy capitals roll subtly (±8°) as they swing broadsides
-          const targetRoll = clamp(-latRate * 0.65, -0.14, 0.14);
+          // Healthy capitals roll subtly (±8°) as they swing broadsides, plus wing damage list
+          const targetRoll = clamp(-latRate * 0.65 + wingRollBias, -0.48, 0.48);
           e.rollRad += (targetRoll - e.rollRad) * 0.18;
         }
 
+        const prevQx = e.qx;
+        const prevQy = e.qy;
+        const prevQz = e.qz;
+        const prevQw = e.qw;
         const q = forwardToQuaternion(e.fx, e.fy, e.fz, e.rollRad);
         e.qx = q.x;
         e.qy = q.y;
         e.qz = q.z;
         e.qw = q.w;
+        const [wx, wy, wz] = computeLocalAngularVelocity(
+          prevQx,
+          prevQy,
+          prevQz,
+          prevQw,
+          q.x,
+          q.y,
+          q.z,
+          q.w,
+          SIM_TICK_DT,
+        );
+        e.angVelX = wx;
+        e.angVelY = wy;
+        e.angVelZ = wz;
       }
 
       // 3. Special abilities (Hack Suite) & Weapon Firing
@@ -1958,6 +2354,7 @@ export function simulateBattle(setup: BattleSetup): BattleLog {
     entities: entities.map((e) => e.meta),
     snapshots,
     events,
+    hullHits,
     summary,
   };
 }

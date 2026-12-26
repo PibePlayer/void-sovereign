@@ -263,4 +263,128 @@ describe('generateCameraScript — 3-Act Hollywood Director', () => {
     const tinyScript = generateCameraScript(tinyLog);
     assertContiguousScript(tinyScript, 2.0, tinyLog);
   });
+
+  it('NEVER focuses cloaked ships in Act II, NEVER focuses unspawned ships, keeps lookOffset gentle, and frames slowmo_kill BEFORE and THROUGH hull fracture', () => {
+    // 1. Check all official skirmish presets + a dedicated stealth-heavy battle
+    const stealthSetup = {
+      id: 'director-stealth-visibility',
+      seed: 31337,
+      planetName: 'Shadow Veil',
+      planetColor: '#818cf8',
+      nebulaSeed: 31,
+      attacker: {
+        side: 'attacker' as const,
+        playerName: 'Shadow Wing',
+        factionId: 'vaelori' as const,
+        blueprints: [
+          {
+            id: 'v-cloak-st',
+            name: 'Phantom Striker',
+            factionId: 'vaelori' as const,
+            hullId: 'striker' as const,
+            weaponId: 'pulse_laser' as const,
+            specialId: 'cloaking_device' as const,
+            totalCost: 35,
+          },
+          {
+            id: 'v-cr-vis',
+            name: 'Visible Cruiser',
+            factionId: 'vaelori' as const,
+            hullId: 'cruiser' as const,
+            weaponId: 'beam_lance' as const,
+            specialId: 'none' as const,
+            totalCost: 110,
+          },
+        ],
+        stacks: [
+          { blueprintId: 'v-cloak-st', count: 14 },
+          { blueprintId: 'v-cr-vis', count: 3 },
+        ],
+      },
+      defender: {
+        side: 'defender' as const,
+        playerName: 'Siege Bastion',
+        factionId: 'ironclad' as const,
+        blueprints: [
+          {
+            id: 'i-bb',
+            name: 'Iron Battleship',
+            factionId: 'ironclad' as const,
+            hullId: 'battleship' as const,
+            weaponId: 'rail_artillery' as const,
+            specialId: 'none' as const,
+            totalCost: 220,
+          },
+          {
+            id: 'i-art',
+            name: 'Siege Battery',
+            factionId: 'ironclad' as const,
+            hullId: 'artillery' as const,
+            weaponId: 'rail_artillery' as const,
+            specialId: 'none' as const,
+            totalCost: 120,
+          },
+        ],
+        stacks: [
+          { blueprintId: 'i-bb', count: 2 },
+          { blueprintId: 'i-art', count: 4 },
+        ],
+      },
+    };
+
+    const logs = [...SKIRMISH_PRESETS.map((p) => simulateBattle(p.setup)), simulateBattle(stealthSetup)];
+    let totalSlowMoChecked = 0;
+
+    for (const log of logs) {
+      const script = generateCameraScript(log);
+      assertContiguousScript(script, log.duration, log);
+
+      const metaMap = new Map(log.entities.map((e) => [e.id, e]));
+      const idxMap = new Map(log.entities.map((e, i) => [e.id, i]));
+
+      for (const shot of script.shots) {
+        // Fix 2: Gentle & proportional lookOffset (<= 25% of closest camera distance)
+        if (shot.lookOffset) {
+          const startDist = Math.hypot(shot.offset[0], shot.offset[1], shot.offset[2]);
+          const endDist = shot.endOffset
+            ? Math.hypot(shot.endOffset[0], shot.endOffset[1], shot.endOffset[2])
+            : startDist;
+          const minDist = Math.min(startDist, endDist);
+          const lookMag = Math.hypot(shot.lookOffset[0], shot.lookOffset[1], shot.lookOffset[2]);
+          expect(lookMag).toBeLessThanOrEqual(minDist * 0.25 + 0.05);
+        }
+
+        // Fix 4: NEVER pick an unspawned ship as focusEntityId (except warp_arrival which has none)
+        if (shot.focusEntityId && shot.shotType !== 'warp_arrival') {
+          const meta = metaMap.get(shot.focusEntityId)!;
+          expect(meta).toBeDefined();
+          expect(meta.spawnTime).toBeLessThanOrEqual(shot.startTime + 1e-6);
+        }
+
+        // Fix 1: NEVER pick a cloaked ship as primary focus in Act II combat shots
+        if (shot.act === 2 && shot.shotType !== 'slowmo_kill' && shot.focusEntityId) {
+          const idx = idxMap.get(shot.focusEntityId)!;
+          for (const snap of log.snapshots) {
+            if (snap.time >= shot.startTime - 1e-6 && snap.time <= shot.endTime + 1e-6) {
+              expect(snap.entities[idx].cloaked).toBe(false);
+            }
+          }
+        }
+
+        // Fix 3: slowmo_kill starts BEFORE deathTime and extends PAST deathTime + 2.0s (at 0.30x)
+        if (shot.shotType === 'slowmo_kill' && shot.focusEntityId) {
+          const victim = metaMap.get(shot.focusEntityId)!;
+          expect(victim.deathTime).not.toBeNull();
+          expect(shot.slowMoFactor).toBeCloseTo(0.3, 2);
+          expect(shot.startTime).toBeLessThan(victim.deathTime!);
+          expect(shot.endTime).toBeGreaterThanOrEqual(
+            Math.min(log.duration - 0.6, victim.deathTime! + 2.0) - 0.01,
+          );
+          totalSlowMoChecked++;
+        }
+      }
+    }
+
+    expect(totalSlowMoChecked).toBeGreaterThan(0);
+  });
 });

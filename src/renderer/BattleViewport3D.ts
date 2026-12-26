@@ -18,13 +18,14 @@ import {
   HullId,
   ProjectedShipMarker,
 } from '../core/types';
+import { DynamicLightPulse, HullDamageSystem, LiveHeroPose } from './HullDamageSystem';
 import {
   getShipBoundingRadius,
   ShipGeometryFactory,
   ShipMaterialSet,
 } from './ShipGeometryFactory';
 import { SpaceEnvironment } from './SpaceEnvironment';
-import { VfxLiveShipState, VfxManager } from './VfxManager';
+import { VfxLightPulse, VfxLiveShipState, VfxManager } from './VfxManager';
 
 export interface BattleViewportCallbacks {
   onFrameUpdate?: (
@@ -54,7 +55,33 @@ interface InstancedBatchBinding {
   side: BattleSide;
 }
 
-interface LiveEntityState extends VfxLiveShipState {
+export interface SubjectScreenStatus {
+  timeSec: number;
+  shotId: string;
+  shotType: string;
+  focusEntityId: string | null;
+  effectiveSubjectId: string | null;
+  subjectAlive: boolean;
+  hasFocus: boolean;
+  onScreen: boolean;
+  ndcX: number;
+  ndcY: number;
+  ndcZ: number;
+  distance: number;
+}
+
+interface MergedLightCandidate {
+  x: number;
+  y: number;
+  z: number;
+  r: number;
+  g: number;
+  b: number;
+  intensity: number;
+  distance: number;
+}
+
+interface LiveEntityState extends VfxLiveShipState, LiveHeroPose {
   pos: THREE.Vector3;
   lastAlivePos: THREE.Vector3;
   quat: THREE.Quaternion;
@@ -99,6 +126,10 @@ const PICK_SNAP_RADIUS_PX = 30;
 const SPEED_DUST_MAX_COUNT = 160;
 const SPEED_DUST_BOX_SIZE = 56;
 const SPEED_DUST_HALF_BOX = SPEED_DUST_BOX_SIZE * 0.5;
+const DYNAMIC_LIGHT_POOL_SIZE = 6;
+const DYNAMIC_LIGHT_DECAY = 1.2;
+const DYNAMIC_LIGHT_MERGE_RADIUS = 14.0;
+const DYNAMIC_LIGHT_MERGE_RADIUS_SQ = DYNAMIC_LIGHT_MERGE_RADIUS * DYNAMIC_LIGHT_MERGE_RADIUS;
 const WORLD_UP = new THREE.Vector3(0, 1, 0);
 const WORLD_FORWARD = new THREE.Vector3(0, 0, 1);
 const WORLD_RIGHT = new THREE.Vector3(1, 0, 0);
@@ -213,6 +244,11 @@ function isFastChaseShot(shotType: CameraShotType | undefined): boolean {
   );
 }
 
+/** Matches HullDamageSystem's fracture-capable hero ships (all non-drone, non-striker hulls). */
+function isHeroFracturableMeta(meta: BattleEntityMeta): boolean {
+  return !meta.isDrone && meta.hullId !== 'striker';
+}
+
 export class BattleViewport3D {
   private readonly container: HTMLElement;
   private readonly callbacks: BattleViewportCallbacks;
@@ -222,8 +258,11 @@ export class BattleViewport3D {
   private readonly camera: THREE.PerspectiveCamera;
   private readonly shipFactory: ShipGeometryFactory;
   private readonly environment: SpaceEnvironment;
+  private readonly hullDamage: HullDamageSystem;
   private readonly vfx: VfxManager;
   private readonly fleetGroup = new THREE.Group();
+  private readonly combatLights: THREE.PointLight[] = [];
+  private readonly mergedLightCandidates: MergedLightCandidate[] = [];
 
   private composer: EffectComposer | null = null;
   private bloomPass: UnrealBloomPass | null = null;
@@ -253,9 +292,12 @@ export class BattleViewport3D {
   private heroBindings: HeroEntityBinding[] = [];
   private instancedBatches: InstancedBatchBinding[] = [];
   private liveStates: LiveEntityState[] = [];
+  private entityFirstAlivePos: THREE.Vector3[] = [];
+  private entityLastAlivePos: THREE.Vector3[] = [];
 
   // Playback state
   private timeSec = 0;
+  private lastEvaluatedTimeSec = -1;
   private playing = false;
   private speed = 1.0;
   private quality: GraphicsQuality = 'ultra';
@@ -315,15 +357,28 @@ export class BattleViewport3D {
   private readonly tmpHorizRight = new THREE.Vector3();
   private readonly tmpHorizUp = new THREE.Vector3();
   private readonly tmpShakeOffset = new THREE.Vector3();
+  private readonly tmpBasisRight = new THREE.Vector3();
+  private readonly tmpBasisUp = new THREE.Vector3();
+  private readonly tmpBiasDirSubj = new THREE.Vector3();
+  private readonly tmpBiasDirSec = new THREE.Vector3();
+  private readonly tmpBiasDirCur = new THREE.Vector3();
+  private readonly tmpSubjectPos = new THREE.Vector3();
+  private readonly tmpWhipFromDir = new THREE.Vector3();
+  private readonly tmpWhipToDir = new THREE.Vector3();
+  private readonly tmpWhipQuat = new THREE.Quaternion();
+  private readonly tmpProjCam = new THREE.Vector3();
+  private readonly tmpProjNdc = new THREE.Vector3();
+  private readonly tmpLightColorA = new THREE.Color();
   private readonly tmpRaycaster = new THREE.Raycaster();
   private readonly tmpNdc = new THREE.Vector2();
   private readonly tmpSphere = new THREE.Sphere();
   private readonly tmpHitPoint = new THREE.Vector3();
   private readonly zeroMatrix = new THREE.Matrix4().makeScale(0, 0, 0);
 
-  // Pre-bound VFX lookups (zero per-frame closure allocations)
+  // Pre-bound VFX & HullDamage lookups (zero per-frame closure allocations)
   private readonly getVfxEntityPosBound: (entityId: string, out: THREE.Vector3) => boolean;
   private readonly getLiveVfxStateBound: (entityIndex: number) => VfxLiveShipState | undefined;
+  private readonly getLiveHeroPoseBound: (entityIndex: number) => LiveHeroPose | undefined;
 
   // Bound DOM listeners for clean removal
   private readonly handlePointerDownBound: (e: PointerEvent) => void;
@@ -366,11 +421,23 @@ export class BattleViewport3D {
 
     this.shipFactory = new ShipGeometryFactory();
     this.environment = new SpaceEnvironment();
+    this.hullDamage = new HullDamageSystem(this.shipFactory);
     this.vfx = new VfxManager();
 
     this.fleetGroup.name = 'battle_fleets';
     this.scene.add(this.fleetGroup);
+    this.scene.add(this.hullDamage.group);
     this.scene.add(this.vfx.group);
+
+    // Pooled dynamic combat PointLights (driven by VfxManager + HullDamageSystem pulses)
+    for (let i = 0; i < DYNAMIC_LIGHT_POOL_SIZE; i++) {
+      const light = new THREE.PointLight(0xffffff, 0, 80, DYNAMIC_LIGHT_DECAY);
+      light.castShadow = false;
+      light.visible = false;
+      light.name = `combat_point_light_${i}`;
+      this.scene.add(light);
+      this.combatLights.push(light);
+    }
 
     const dust = this.createSpeedDustField();
     this.speedDustLines = dust.lines;
@@ -379,15 +446,11 @@ export class BattleViewport3D {
     this.speedDustLines.visible = false;
     this.scene.add(this.speedDustLines);
 
-    this.getVfxEntityPosBound = (entityId: string, out: THREE.Vector3): boolean => {
-      const idx = this.entityIdToIndex.get(entityId);
-      if (idx === undefined) return false;
-      const st = this.liveStates[idx];
-      if (!st || !st.hasSeenAlive) return false;
-      out.copy(st.alive ? st.pos : st.lastAlivePos);
-      return true;
-    };
+    this.getVfxEntityPosBound = (entityId: string, out: THREE.Vector3): boolean =>
+      this.resolveEntityPosition(entityId, this.timeSec, out);
     this.getLiveVfxStateBound = (entityIndex: number): VfxLiveShipState | undefined =>
+      this.liveStates[entityIndex];
+    this.getLiveHeroPoseBound = (entityIndex: number): LiveHeroPose | undefined =>
       this.liveStates[entityIndex];
 
     this.initPostProcessing();
@@ -553,6 +616,7 @@ export class BattleViewport3D {
     this.log = log;
     this.script = script;
     this.timeSec = 0;
+    this.lastEvaluatedTimeSec = -1;
     this.playing = false;
     this.lastEventCursorTime = -0.001;
     this.lastShotId = null;
@@ -563,8 +627,10 @@ export class BattleViewport3D {
     this.speedDustAlpha = 0;
     this.impactAberration = 0;
 
-    // Build environment & full snapshot-aware VFX pipeline
+    // Build environment, localized hull-damage/fracture system, & full snapshot-aware VFX pipeline
     this.environment.build(this.scene, this.renderer, log.setup, this.quality);
+    this.hullDamage.setQuality(this.quality);
+    this.hullDamage.loadBattle(log);
     this.vfx.setQuality(this.quality);
     this.vfx.loadBattle(log);
 
@@ -576,6 +642,10 @@ export class BattleViewport3D {
     for (let i = 0; i < log.entities.length; i++) {
       this.entityIdToIndex.set(log.entities[i].id, i);
     }
+
+    // Precompute deterministic first-alive & last-alive positions so seek(t) to any timestamp never falls back to (0,0,0)
+    this.precomputeEntityAnchorPositions(log);
+
     for (const ev of log.events) {
       if (ev.type === 'shield_hit' && ev.targetId) {
         let list = this.shieldHitTimes.get(ev.targetId);
@@ -622,9 +692,11 @@ export class BattleViewport3D {
     this.shockwaveEvents.sort((a, b) => a.time - b.time);
 
     // Allocate live state array
-    this.liveStates = log.entities.map(() => ({
-      pos: new THREE.Vector3(),
-      lastAlivePos: new THREE.Vector3(),
+    this.liveStates = log.entities.map((_, i) => ({
+      pos: this.entityFirstAlivePos[i] ? this.entityFirstAlivePos[i].clone() : new THREE.Vector3(),
+      lastAlivePos: this.entityFirstAlivePos[i]
+        ? this.entityFirstAlivePos[i].clone()
+        : new THREE.Vector3(),
       quat: new THREE.Quaternion(),
       hp: 0,
       shield: 0,
@@ -724,6 +796,29 @@ export class BattleViewport3D {
     this.emitFrameUpdate();
   }
 
+  private precomputeEntityAnchorPositions(log: BattleLog): void {
+    const count = log.entities.length;
+    this.entityFirstAlivePos = new Array<THREE.Vector3>(count);
+    this.entityLastAlivePos = new Array<THREE.Vector3>(count);
+
+    for (let i = 0; i < count; i++) {
+      const meta = log.entities[i];
+      const firstPos = new THREE.Vector3();
+      if (!this.sampleSnapshotPosition(i, meta.spawnTime, firstPos)) {
+        this.sampleSnapshotPosition(i, 0, firstPos);
+      }
+      this.entityFirstAlivePos[i] = firstPos;
+
+      const lastPos = new THREE.Vector3();
+      const lastT =
+        meta.deathTime !== null ? Math.max(meta.spawnTime, meta.deathTime - 0.02) : log.duration;
+      if (!this.sampleSnapshotPosition(i, lastT, lastPos)) {
+        lastPos.copy(firstPos);
+      }
+      this.entityLastAlivePos[i] = lastPos;
+    }
+  }
+
   private clearBattleScene(): void {
     for (const h of this.heroBindings) {
       this.fleetGroup.remove(h.group);
@@ -739,7 +834,12 @@ export class BattleViewport3D {
     this.instancedBatches = [];
 
     this.liveStates = [];
+    this.entityFirstAlivePos = [];
+    this.entityLastAlivePos = [];
+    this.lastEvaluatedTimeSec = -1;
+    this.hullDamage.reset();
     this.vfx.reset();
+    this.disableAllCombatLights();
   }
 
   public play(): void {
@@ -748,6 +848,7 @@ export class BattleViewport3D {
       this.timeSec = 0;
       this.lastEventCursorTime = -0.001;
       this.lastShotId = null;
+      this.lastEvaluatedTimeSec = -1;
     }
     this.playing = true;
     this.emitFrameUpdate();
@@ -764,9 +865,14 @@ export class BattleViewport3D {
     this.timeSec = clamped;
     this.lastEventCursorTime = clamped;
     this.lastShotId = null;
+    this.lastEvaluatedTimeSec = -1;
     this.evaluateAtTime(clamped, 0, true);
     this.renderScene();
     this.emitFrameUpdate();
+  }
+
+  public getBattleLog(): BattleLog | null {
+    return this.log;
   }
 
   public getCurrentTime(): number {
@@ -779,6 +885,82 @@ export class BattleViewport3D {
 
   public getCurrentShot(): CameraShot | null {
     return this.getActiveShot(this.timeSec);
+  }
+
+  public getSubjectScreenStatus(): SubjectScreenStatus {
+    const shot = this.getActiveShot(this.timeSec);
+    const shotId = shot?.id ?? '';
+    const shotType = shot?.shotType ?? 'none';
+    const focusEntityId = this.focusEntityId ?? shot?.focusEntityId ?? null;
+
+    if (!this.log) {
+      return {
+        timeSec: this.timeSec,
+        shotId,
+        shotType,
+        focusEntityId,
+        effectiveSubjectId: null,
+        subjectAlive: false,
+        hasFocus: false,
+        onScreen: false,
+        ndcX: 0,
+        ndcY: 0,
+        ndcZ: 0,
+        distance: 0,
+      };
+    }
+
+    const resolved = this.resolveEffectiveSubject(shot, this.timeSec, this.tmpSubjectPos);
+    if (!resolved.hasSubject || !resolved.effectiveSubjectId) {
+      return {
+        timeSec: this.timeSec,
+        shotId,
+        shotType,
+        focusEntityId,
+        effectiveSubjectId: null,
+        subjectAlive: false,
+        hasFocus: false,
+        onScreen: false,
+        ndcX: 0,
+        ndcY: 0,
+        ndcZ: 0,
+        distance: 0,
+      };
+    }
+
+    this.camera.updateMatrixWorld();
+    this.camera.matrixWorldInverse.copy(this.camera.matrixWorld).invert();
+
+    this.tmpProjCam.copy(this.tmpSubjectPos).applyMatrix4(this.camera.matrixWorldInverse);
+    const depth = -this.tmpProjCam.z;
+    const distance = this.camera.position.distanceTo(this.tmpSubjectPos);
+
+    this.tmpProjNdc.copy(this.tmpSubjectPos).project(this.camera);
+    const ndcX = this.tmpProjNdc.x;
+    const ndcY = this.tmpProjNdc.y;
+    const ndcZ = this.tmpProjNdc.z;
+
+    const onScreen =
+      depth > 0 &&
+      ndcZ >= -1 &&
+      ndcZ <= 1 &&
+      Math.abs(ndcX) <= 1.0 &&
+      Math.abs(ndcY) <= 1.0;
+
+    return {
+      timeSec: this.timeSec,
+      shotId,
+      shotType,
+      focusEntityId,
+      effectiveSubjectId: resolved.effectiveSubjectId,
+      subjectAlive: resolved.alive,
+      hasFocus: true,
+      onScreen,
+      ndcX,
+      ndcY,
+      ndcZ,
+      distance,
+    };
   }
 
   public setSpeed(mult: number): void {
@@ -806,6 +988,7 @@ export class BattleViewport3D {
       this.speedDustAlpha = 0;
     } else {
       this.lastShotId = null;
+      this.lastEvaluatedTimeSec = -1;
     }
   }
 
@@ -815,12 +998,16 @@ export class BattleViewport3D {
 
     const dprCap = q === 'low' ? 1 : q === 'medium' ? 1.5 : 2;
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, dprCap));
+    this.hullDamage.setQuality(q);
     this.vfx.setQuality(q);
     this.initPostProcessing();
 
     if (q === 'low') {
       this.speedDustLines.visible = false;
       this.speedDustAlpha = 0;
+      this.disableAllCombatLights();
+    } else if (this.log) {
+      this.updateDynamicCombatLights(this.timeSec);
     }
 
     if (this.log) {
@@ -832,9 +1019,8 @@ export class BattleViewport3D {
     this.focusEntityId = entityId;
     if (entityId && this.cameraMode === 'free') {
       const idx = this.entityIdToIndex.get(entityId);
-      if (idx !== undefined && this.liveStates[idx]) {
-        const st = this.liveStates[idx];
-        this.freeTarget.copy(st.alive ? st.pos : st.lastAlivePos);
+      if (idx !== undefined && this.resolveEntityPosition(entityId, this.timeSec, this.tmpPosA)) {
+        this.freeTarget.copy(this.tmpPosA);
         const meta = this.log?.entities[idx];
         if (meta) {
           this.freeDistance = clamp(Math.max(24, meta.radius * 5.2), 18, 280);
@@ -889,7 +1075,12 @@ export class BattleViewport3D {
           this.timeSec - meta.deathTime <= RECENT_DEATH_MARKER_WINDOW);
       if (!selectable) continue;
 
-      const worldPos = st.alive ? st.pos : st.lastAlivePos;
+      const worldPos = this.tmpPosA;
+      if (st.alive) {
+        worldPos.copy(st.pos);
+      } else if (!this.resolveEntityPosition(meta.id, this.timeSec, worldPos)) {
+        worldPos.copy(st.lastAlivePos);
+      }
 
       // Check in front of camera
       this.tmpVec.subVectors(worldPos, this.camera.position);
@@ -1012,6 +1203,7 @@ export class BattleViewport3D {
         this.timeSec = 0;
         this.lastEventCursorTime = -0.001;
         this.lastShotId = null;
+        this.lastEvaluatedTimeSec = -1;
         this.playing = true;
 
         this.evaluateAtTime(0, 0, true);
@@ -1142,8 +1334,14 @@ export class BattleViewport3D {
     this.interpolateSnapshots(t);
     this.syncShipVisuals(t);
 
+    // Update localized hull damage, craters, directional breaches & 3D rigid-body fracture chunks
+    this.hullDamage.update(t, this.log.entities, this.getLiveHeroPoseBound);
+
     this.vfx.update(t, this.getVfxEntityPosBound);
     this.vfx.updateDynamicShipFx(t, this.log.entities, this.getLiveVfxStateBound);
+
+    // Drive pooled dynamic PointLights from VfxManager + HullDamageSystem flashes
+    this.updateDynamicCombatLights(t);
 
     this.updateCamera(t, dt, snapCamera);
     this.camera.updateMatrixWorld();
@@ -1157,6 +1355,160 @@ export class BattleViewport3D {
       this.cinematicPass.uniforms.uTime.value = t;
       this.cinematicPass.uniforms.uImpactAberration.value = this.impactAberration;
     }
+  }
+
+  private getDynamicLightBudget(): number {
+    if (this.quality === 'ultra') return 6;
+    if (this.quality === 'medium') return 3;
+    return 0;
+  }
+
+  private disableAllCombatLights(): void {
+    for (let i = 0; i < this.combatLights.length; i++) {
+      const light = this.combatLights[i];
+      light.intensity = 0;
+      light.visible = false;
+    }
+  }
+
+  private updateDynamicCombatLights(t: number): void {
+    const budget = this.getDynamicLightBudget();
+    if (budget <= 0) {
+      this.disableAllCombatLights();
+      return;
+    }
+
+    const vfxPulses: VfxLightPulse[] = this.vfx.getActiveLightPulses(t);
+    const hullPulses: DynamicLightPulse[] = this.hullDamage.getActiveDynamicLights(t);
+
+    // Spatially merge overlapping pulses from VfxManager & HullDamageSystem so simultaneous
+    // capital explosions + hull fractures illuminate armor vividly without clipping to flat white.
+    this.mergedLightCandidates.length = 0;
+
+    const ingestPulse = (p: VfxLightPulse | DynamicLightPulse): void => {
+      if (
+        !Number.isFinite(p.intensity) ||
+        p.intensity <= 0.15 ||
+        !Number.isFinite(p.distance) ||
+        p.distance <= 1
+      ) {
+        return;
+      }
+      this.tmpLightColorA.setHex(p.color);
+      for (let i = 0; i < this.mergedLightCandidates.length; i++) {
+        const c = this.mergedLightCandidates[i];
+        const dx = c.x - p.x;
+        const dy = c.y - p.y;
+        const dz = c.z - p.z;
+        if (dx * dx + dy * dy + dz * dz <= DYNAMIC_LIGHT_MERGE_RADIUS_SQ) {
+          const hi = Math.max(c.intensity, p.intensity);
+          const lo = Math.min(c.intensity, p.intensity);
+          const total = c.intensity + p.intensity;
+          const wP = p.intensity / Math.max(1e-4, total);
+          c.x += (p.x - c.x) * wP;
+          c.y += (p.y - c.y) * wP;
+          c.z += (p.z - c.z) * wP;
+          c.r += (this.tmpLightColorA.r - c.r) * wP;
+          c.g += (this.tmpLightColorA.g - c.g) * wP;
+          c.b += (this.tmpLightColorA.b - c.b) * wP;
+          c.intensity = hi + lo * 0.25;
+          c.distance = Math.max(c.distance, p.distance);
+          return;
+        }
+      }
+      this.mergedLightCandidates.push({
+        x: p.x,
+        y: p.y,
+        z: p.z,
+        r: this.tmpLightColorA.r,
+        g: this.tmpLightColorA.g,
+        b: this.tmpLightColorA.b,
+        intensity: p.intensity,
+        distance: p.distance,
+      });
+    };
+
+    for (let i = 0; i < hullPulses.length; i++) {
+      ingestPulse(hullPulses[i]);
+    }
+    for (let i = 0; i < vfxPulses.length; i++) {
+      ingestPulse(vfxPulses[i]);
+    }
+
+    if (this.mergedLightCandidates.length > 1) {
+      this.mergedLightCandidates.sort((a, b) => b.intensity - a.intensity);
+    }
+
+    const activeCount = Math.min(budget, this.mergedLightCandidates.length);
+    for (let i = 0; i < this.combatLights.length; i++) {
+      const light = this.combatLights[i];
+      if (i < activeCount) {
+        const c = this.mergedLightCandidates[i];
+        // Soft-knee headroom compression calibrated for ACES Filmic + UnrealBloomPass (threshold 0.82)
+        const balancedIntensity =
+          c.intensity <= 32 ? c.intensity : 32 + 14 * (1 - Math.exp(-(c.intensity - 32) / 26));
+        light.position.set(c.x, c.y, c.z);
+        light.color.setRGB(c.r, c.g, c.b);
+        light.intensity = balancedIntensity;
+        light.distance = clamp(c.distance, 20, 210);
+        light.visible = true;
+      } else {
+        light.intensity = 0;
+        light.visible = false;
+      }
+    }
+  }
+
+  private sampleSnapshotPosition(
+    entityIndex: number,
+    targetTime: number,
+    out: THREE.Vector3,
+  ): boolean {
+    const log = this.log;
+    if (!log || log.snapshots.length === 0) return false;
+
+    const snaps = log.snapshots;
+    let idxA = 0;
+    let idxB = 0;
+
+    if (targetTime <= snaps[0].time) {
+      idxA = 0;
+      idxB = 0;
+    } else if (targetTime >= snaps[snaps.length - 1].time) {
+      idxA = snaps.length - 1;
+      idxB = snaps.length - 1;
+    } else {
+      let lo = 0;
+      let hi = snaps.length - 1;
+      while (lo + 1 < hi) {
+        const mid = (lo + hi) >>> 1;
+        if (snaps[mid].time <= targetTime) {
+          lo = mid;
+        } else {
+          hi = mid;
+        }
+      }
+      idxA = lo;
+      idxB = hi;
+    }
+
+    const snapA = snaps[idxA];
+    const snapB = snaps[idxB];
+    const fA = this.getFrameForEntity(snapA.entities, entityIndex);
+    const fB = this.getFrameForEntity(snapB.entities, entityIndex);
+    if (!fA && !fB) return false;
+
+    const a = fA ?? fB!;
+    const b = fB ?? fA!;
+    const span = snapB.time - snapA.time;
+    const alpha = span > 1e-5 ? clamp((targetTime - snapA.time) / span, 0, 1) : 0;
+
+    out.set(
+      a.x + (b.x - a.x) * alpha,
+      a.y + (b.y - a.y) * alpha,
+      a.z + (b.z - a.z) * alpha,
+    );
+    return Number.isFinite(out.x) && Number.isFinite(out.y) && Number.isFinite(out.z);
   }
 
   private interpolateSnapshots(t: number): void {
@@ -1212,7 +1564,8 @@ export class BattleViewport3D {
 
       const spawned = t >= meta.spawnTime;
       const dead = meta.deathTime !== null && t >= meta.deathTime;
-      const isAlive = spawned && !dead && (alpha < 0.5 ? a.alive : b.alive);
+      // Match HullDamageSystem's exact deathTime boundary for zero-gap / zero-overlap handoff
+      const isAlive = spawned && !dead;
 
       this.tmpPosA.set(a.x, a.y, a.z);
       this.tmpPosB.set(b.x, b.y, b.z);
@@ -1249,16 +1602,27 @@ export class BattleViewport3D {
       live.hacked = alpha < 0.5 ? a.hacked : b.hacked;
       live.alive = isAlive;
 
+      // Keep lastAlivePos scrub-deterministic even on direct seek(t) jumps
       if (isAlive) {
         live.lastAlivePos.copy(live.pos);
         live.hasSeenAlive = true;
-      } else if (!live.hasSeenAlive) {
+      } else if (dead && this.entityLastAlivePos[i]) {
+        live.lastAlivePos.copy(this.entityLastAlivePos[i]);
+        live.hasSeenAlive = true;
+      } else if (this.entityFirstAlivePos[i]) {
+        live.lastAlivePos.copy(this.entityFirstAlivePos[i]);
+      } else {
         live.lastAlivePos.copy(live.pos);
       }
 
-      // Brief 0.16s shrink-out flash right at deathTime before hiding
+      // Hero ships hand off instantaneously to HullDamageSystem 3D fracture chunks at deathTime;
+      // only instanced fighters/drones and cloaking strikers keep the quick 0.16s vanish flash.
+      const isHeroFracturable = isHeroFracturableMeta(meta);
       const inDeathFade =
-        meta.deathTime !== null && t >= meta.deathTime && t <= meta.deathTime + 0.16;
+        !isHeroFracturable &&
+        meta.deathTime !== null &&
+        t >= meta.deathTime &&
+        t <= meta.deathTime + 0.16;
       live.visible = isAlive || inDeathFade;
     }
   }
@@ -1287,8 +1651,14 @@ export class BattleViewport3D {
     for (const h of this.heroBindings) {
       const meta = log.entities[h.entityIndex];
       const live = this.liveStates[h.entityIndex];
+      const isHeroFracturable = isHeroFracturableMeta(meta);
 
-      if (!live.visible) {
+      // Seamless handoff: immediately hide intact hero ship on the exact frame of destruction
+      // so HullDamageSystem's matching 3D fractured hull sections take over with zero shrink-out!
+      if (
+        !live.visible ||
+        (isHeroFracturable && (!live.alive || (meta.deathTime !== null && t >= meta.deathTime)))
+      ) {
         h.group.visible = false;
         continue;
       }
@@ -1297,13 +1667,13 @@ export class BattleViewport3D {
       h.group.position.copy(live.pos);
       h.group.quaternion.copy(live.quat);
 
-      // Warp-in stretch & death collapse
+      // Warp-in stretch (and quick vanish only for non-fracturable cloaking strikers)
       const warpAge = t - meta.spawnTime;
       if (warpAge >= 0 && warpAge < 0.45) {
         const wu = warpAge / 0.45;
         const ease = 1 - Math.pow(1 - wu, 3);
         h.group.scale.set(0.45 + 0.55 * ease, 0.45 + 0.55 * ease, 3.0 - 2.0 * ease);
-      } else if (meta.deathTime !== null && t >= meta.deathTime) {
+      } else if (!isHeroFracturable && meta.deathTime !== null && t >= meta.deathTime) {
         const du = clamp((t - meta.deathTime) / 0.16, 0, 1);
         const s = Math.max(0.01, 1 - du);
         h.group.scale.setScalar(s);
@@ -1446,14 +1816,398 @@ export class BattleViewport3D {
     return t < shots[0].startTime ? shots[0] : shots[shots.length - 1];
   }
 
-  private resolveEntityPosition(entityId: string | undefined, out: THREE.Vector3): boolean {
-    if (!entityId) return false;
+  private resolveEntityPosition(
+    entityId: string | undefined,
+    timeSec: number,
+    out: THREE.Vector3,
+  ): boolean {
+    if (!entityId || !this.log) return false;
     const idx = this.entityIdToIndex.get(entityId);
     if (idx === undefined) return false;
-    const st = this.liveStates[idx];
-    if (!st || !st.hasSeenAlive) return false;
-    out.copy(st.alive ? st.pos : st.lastAlivePos);
-    return true;
+
+    const meta = this.log.entities[idx];
+    const live = this.liveStates[idx];
+
+    // 1. Destroyed entity: lock onto live 3D tumbling wreckage centroid from HullDamageSystem first;
+    //    fall back to exact pre-death snapshot interpolation (never (0,0,0)).
+    if (meta.deathTime !== null && timeSec >= meta.deathTime) {
+      if (this.hullDamage.getWreckageCentroid(entityId, timeSec, out)) {
+        return true;
+      }
+      if (this.sampleSnapshotPosition(idx, Math.max(meta.spawnTime, meta.deathTime - 0.02), out)) {
+        return true;
+      }
+      const cachedLast = this.entityLastAlivePos[idx];
+      if (cachedLast) {
+        out.copy(cachedLast);
+        return true;
+      }
+      if (live) {
+        out.copy(live.lastAlivePos);
+        return true;
+      }
+      return false;
+    }
+
+    // 2. Staggered warp-in (pre-spawn): resolve first alive / warp-entry snapshot position
+    if (timeSec < meta.spawnTime) {
+      if (this.sampleSnapshotPosition(idx, meta.spawnTime, out)) {
+        return true;
+      }
+      const cachedFirst = this.entityFirstAlivePos[idx];
+      if (cachedFirst) {
+        out.copy(cachedFirst);
+        return true;
+      }
+      if (live) {
+        out.copy(live.pos);
+        return true;
+      }
+      return false;
+    }
+
+    // 3. Alive at timeSec: O(1) read from current live state if matching timeSec, else direct snapshot interpolation
+    if (live && live.alive && Math.abs(timeSec - this.timeSec) < 1e-4) {
+      out.copy(live.pos);
+      return true;
+    }
+    if (this.sampleSnapshotPosition(idx, timeSec, out)) {
+      return true;
+    }
+    if (live) {
+      out.copy(live.pos);
+      return true;
+    }
+    return false;
+  }
+
+  private computeWhipPanTiming(
+    shot: CameraShot,
+    timeSec: number,
+  ): { u: number; whipProgress: number; whipEase: number; whipImpulse: number } {
+    const shotDur = Math.max(0.01, shot.endTime - shot.startTime);
+    const u = clamp((timeSec - shot.startTime) / shotDur, 0, 1);
+    const whipTime = shot.whipTime ?? shot.startTime + shotDur * 0.45;
+    const minStart = shot.startTime + shotDur * 0.35;
+    const maxEnd = shot.startTime + shotDur * 0.65;
+    const whipStart = clamp(whipTime - 0.18, minStart, Math.max(minStart, maxEnd - 0.08));
+    const whipEnd = clamp(whipTime + 0.28, Math.min(maxEnd, whipStart + 0.08), maxEnd);
+    const whipProgress = clamp(
+      (timeSec - whipStart) / Math.max(0.05, whipEnd - whipStart),
+      0,
+      1,
+    );
+    const whipEase = cubicEaseInOut(whipProgress);
+    const whipImpulse = Math.sin(whipProgress * Math.PI);
+    return { u, whipProgress, whipEase, whipImpulse };
+  }
+
+  private resolveEffectiveSubject(
+    shot: CameraShot | null,
+    timeSec: number,
+    outPos: THREE.Vector3,
+  ): {
+    effectiveSubjectId: string | null;
+    meta: BattleEntityMeta | null;
+    alive: boolean;
+    radius: number;
+    hasSubject: boolean;
+    enforce: boolean;
+  } {
+    if (!this.log) {
+      return {
+        effectiveSubjectId: null,
+        meta: null,
+        alive: false,
+        radius: 6,
+        hasSubject: false,
+        enforce: false,
+      };
+    }
+
+    // Manual Battle Scan focus override
+    if (this.focusEntityId) {
+      const idx = this.entityIdToIndex.get(this.focusEntityId);
+      if (idx !== undefined && this.resolveEntityPosition(this.focusEntityId, timeSec, outPos)) {
+        const meta = this.log.entities[idx];
+        const alive =
+          timeSec >= meta.spawnTime && (meta.deathTime === null || timeSec < meta.deathTime);
+        const radius = Math.max(meta.radius, getShipBoundingRadius(meta.hullId, meta.isDrone));
+        return {
+          effectiveSubjectId: meta.id,
+          meta,
+          alive,
+          radius,
+          hasSubject: true,
+          enforce: true,
+        };
+      }
+    }
+
+    if (!shot || !shot.focusEntityId) {
+      return {
+        effectiveSubjectId: null,
+        meta: null,
+        alive: false,
+        radius: 6,
+        hasSubject: false,
+        enforce: false,
+      };
+    }
+
+    let targetEntityId = shot.focusEntityId;
+    let enforce = true;
+
+    if (shot.shotType === 'whip_pan') {
+      const { u, whipProgress, whipEase } = this.computeWhipPanTiming(shot, timeSec);
+      const whipTargetId = shot.whipToEntityId ?? shot.secondaryEntityId;
+      if (whipTargetId && this.entityIdToIndex.has(whipTargetId)) {
+        if (u < 0.35 || whipProgress <= 0.05) {
+          targetEntityId = shot.focusEntityId;
+          enforce = true;
+        } else if (u > 0.65 || whipProgress >= 0.95) {
+          targetEntityId = whipTargetId;
+          enforce = true;
+        } else {
+          // Mid-whip rapid pan: report closer endpoint without interrupting the smooth whip sweep
+          targetEntityId = whipEase < 0.5 ? shot.focusEntityId : whipTargetId;
+          enforce = false;
+        }
+      }
+    }
+
+    const idx = this.entityIdToIndex.get(targetEntityId);
+    if (idx === undefined || !this.resolveEntityPosition(targetEntityId, timeSec, outPos)) {
+      return {
+        effectiveSubjectId: null,
+        meta: null,
+        alive: false,
+        radius: 6,
+        hasSubject: false,
+        enforce: false,
+      };
+    }
+
+    const meta = this.log.entities[idx];
+    const alive =
+      timeSec >= meta.spawnTime && (meta.deathTime === null || timeSec < meta.deathTime);
+    const radius = Math.max(meta.radius, getShipBoundingRadius(meta.hullId, meta.isDrone));
+
+    return {
+      effectiveSubjectId: meta.id,
+      meta,
+      alive,
+      radius,
+      hasSubject: true,
+      enforce,
+    };
+  }
+
+  /**
+   * Applies shot.lookOffset clamped angularly & spatially relative to camera distance and FOV
+   * so rule-of-thirds composition never pushes a focused subject outside the central safe box.
+   */
+  private applyClampedLookOffset(
+    camPos: THREE.Vector3,
+    subjectPos: THREE.Vector3,
+    lx: number,
+    ly: number,
+    lz: number,
+    fovDeg: number,
+    maxFractionOfHalfFov: number,
+    outTarget: THREE.Vector3,
+  ): void {
+    if (Math.abs(lx) < 1e-5 && Math.abs(ly) < 1e-5 && Math.abs(lz) < 1e-5) {
+      outTarget.copy(subjectPos);
+      return;
+    }
+
+    this.tmpBiasDirSubj.subVectors(subjectPos, camPos);
+    const distSubj = this.tmpBiasDirSubj.length();
+    if (distSubj < 1e-4) {
+      outTarget.copy(subjectPos);
+      return;
+    }
+    this.tmpBiasDirSubj.multiplyScalar(1 / distSubj);
+
+    const refUp = Math.abs(this.tmpBiasDirSubj.y) > 0.992 ? WORLD_FORWARD : WORLD_UP;
+    this.tmpBasisRight.crossVectors(this.tmpBiasDirSubj, refUp).normalize();
+    this.tmpBasisUp.crossVectors(this.tmpBasisRight, this.tmpBiasDirSubj).normalize();
+
+    const maxFrac = clamp(maxFractionOfHalfFov, 0, 0.28);
+    const halfVRad = THREE.MathUtils.degToRad(clamp(fovDeg, 18, 85) * 0.5);
+    const aspect = Math.max(0.5, this.camera.aspect || this.width / Math.max(1, this.height));
+    const halfHRad = Math.atan(Math.tan(halfVRad) * aspect);
+    const maxAngH = maxFrac * halfHRad;
+    const maxAngV = maxFrac * halfVRad;
+
+    // Cap raw Euclidean offset magnitude relative to distance so depth offsets never invert view ray
+    const rawLen = Math.hypot(lx, ly, lz);
+    const maxSpatial = distSubj * 0.28;
+    const s = rawLen > maxSpatial && rawLen > 1e-5 ? maxSpatial / rawLen : 1;
+
+    this.tmpBiasDirCur.set(
+      subjectPos.x + lx * s - camPos.x,
+      subjectPos.y + ly * s - camPos.y,
+      subjectPos.z + lz * s - camPos.z,
+    );
+    if (this.tmpBiasDirCur.lengthSq() < 1e-6) {
+      outTarget.copy(subjectPos);
+      return;
+    }
+    this.tmpBiasDirCur.normalize();
+
+    const curFwd = Math.max(0.15, this.tmpBiasDirCur.dot(this.tmpBiasDirSubj));
+    let angH = Math.atan2(this.tmpBiasDirCur.dot(this.tmpBasisRight), curFwd);
+    let angV = Math.atan2(this.tmpBiasDirCur.dot(this.tmpBasisUp), curFwd);
+
+    const normH = maxAngH > 1e-5 ? angH / maxAngH : 0;
+    const normV = maxAngV > 1e-5 ? angV / maxAngV : 0;
+    const normR = Math.hypot(normH, normV);
+    if (normR > 1) {
+      angH /= normR;
+      angV /= normR;
+    }
+
+    outTarget
+      .copy(subjectPos)
+      .addScaledVector(this.tmpBasisRight, Math.tan(angH) * distSubj)
+      .addScaledVector(this.tmpBasisUp, Math.tan(angV) * distSubj);
+  }
+
+  /**
+   * Angularly biases outTarget from subjectPos toward secondaryPos while limiting total angular
+   * deviation to at most maxFractionOfHalfFov (<= 0.28) of the camera's half-FOV (respecting aspect).
+   */
+  private biasLookTargetSafely(
+    camPos: THREE.Vector3,
+    subjectPos: THREE.Vector3,
+    secondaryPos: THREE.Vector3,
+    maxFractionOfHalfFov: number,
+    fovDeg: number,
+    outTarget: THREE.Vector3,
+  ): void {
+    this.tmpBiasDirSubj.subVectors(subjectPos, camPos);
+    const distSubj = this.tmpBiasDirSubj.length();
+    if (distSubj < 1e-4) {
+      outTarget.copy(subjectPos);
+      return;
+    }
+    this.tmpBiasDirSubj.multiplyScalar(1 / distSubj);
+
+    this.tmpBiasDirSec.subVectors(secondaryPos, camPos);
+    const distSec = this.tmpBiasDirSec.length();
+    if (distSec < 1e-4) return;
+    this.tmpBiasDirSec.multiplyScalar(1 / distSec);
+
+    const refUp = Math.abs(this.tmpBiasDirSubj.y) > 0.992 ? WORLD_FORWARD : WORLD_UP;
+    this.tmpBasisRight.crossVectors(this.tmpBiasDirSubj, refUp).normalize();
+    this.tmpBasisUp.crossVectors(this.tmpBasisRight, this.tmpBiasDirSubj).normalize();
+
+    const maxFrac = clamp(maxFractionOfHalfFov, 0, 0.28);
+    const halfVRad = THREE.MathUtils.degToRad(clamp(fovDeg, 18, 85) * 0.5);
+    const aspect = Math.max(0.5, this.camera.aspect || this.width / Math.max(1, this.height));
+    const halfHRad = Math.atan(Math.tan(halfVRad) * aspect);
+    const maxAngH = maxFrac * halfHRad;
+    const maxAngV = maxFrac * halfVRad;
+
+    // Measure current angular offset of outTarget relative to subjectPos
+    this.tmpBiasDirCur.subVectors(outTarget, camPos);
+    let curAngH = 0;
+    let curAngV = 0;
+    if (this.tmpBiasDirCur.lengthSq() > 1e-6) {
+      this.tmpBiasDirCur.normalize();
+      const curFwd = Math.max(0.15, this.tmpBiasDirCur.dot(this.tmpBiasDirSubj));
+      curAngH = Math.atan2(this.tmpBiasDirCur.dot(this.tmpBasisRight), curFwd);
+      curAngV = Math.atan2(this.tmpBiasDirCur.dot(this.tmpBasisUp), curFwd);
+    }
+
+    // Measure secondary target angular offset relative to subjectPos
+    const secFwd = this.tmpBiasDirSec.dot(this.tmpBiasDirSubj);
+    if (secFwd <= -0.35) {
+      return;
+    }
+    const pullFactor = secFwd > 0 ? 0.34 : 0.34 * clamp((secFwd + 0.35) / 0.35, 0, 1);
+    const secAngH = Math.atan2(this.tmpBiasDirSec.dot(this.tmpBasisRight), Math.max(0.15, secFwd));
+    const secAngV = Math.atan2(this.tmpBiasDirSec.dot(this.tmpBasisUp), Math.max(0.15, secFwd));
+
+    let finalAngH = clamp(curAngH + secAngH * pullFactor, -maxAngH, maxAngH);
+    let finalAngV = clamp(curAngV + secAngV * pullFactor, -maxAngV, maxAngV);
+
+    // Elliptical clamp so diagonal combinations never exceed maxFrac of half-FOV
+    const normH = maxAngH > 1e-5 ? finalAngH / maxAngH : 0;
+    const normV = maxAngV > 1e-5 ? finalAngV / maxAngV : 0;
+    const normR = Math.hypot(normH, normV);
+    if (normR > 1) {
+      finalAngH /= normR;
+      finalAngV /= normR;
+    }
+
+    outTarget
+      .copy(subjectPos)
+      .addScaledVector(this.tmpBasisRight, Math.tan(finalAngH) * distSubj)
+      .addScaledVector(this.tmpBasisUp, Math.tan(finalAngV) * distSubj);
+  }
+
+  /**
+   * Mathematical NDC frustum guarantee: ensures the active focus subject is strictly in front of
+   * the camera, outside the ship's bounding sphere (> radius * 1.4), and inside the safe central
+   * framing box (|ndcX| <= 0.58, |ndcY| <= 0.50) after smoothing, sway, and shockwaves.
+   */
+  private enforceSubjectInFrame(subjectPos: THREE.Vector3, subjectRadius: number): void {
+    const minClearance = Math.max(4.0, subjectRadius * 1.65);
+    this.tmpVec.subVectors(this.camRenderPos, subjectPos);
+    const camDist = this.tmpVec.length();
+    if (camDist < minClearance) {
+      if (camDist < 1e-4) {
+        this.tmpVec.set(0, 0.35, 1).normalize();
+      } else {
+        this.tmpVec.multiplyScalar(1 / camDist);
+      }
+      this.camRenderPos.copy(subjectPos).addScaledVector(this.tmpVec, minClearance);
+      if (this.camCurrentPos.distanceTo(subjectPos) < minClearance) {
+        this.camCurrentPos.copy(this.camRenderPos);
+      }
+    }
+
+    for (let iter = 0; iter < 3; iter++) {
+      this.applyCameraPoseWithRoll(this.camRenderPos, this.camRenderTarget, this.camCurrentRollDeg);
+      this.camera.updateMatrixWorld();
+      this.camera.matrixWorldInverse.copy(this.camera.matrixWorld).invert();
+
+      this.tmpProjCam.copy(subjectPos).applyMatrix4(this.camera.matrixWorldInverse);
+      const depth = -this.tmpProjCam.z;
+      this.tmpProjNdc.copy(subjectPos).project(this.camera);
+
+      const behind =
+        depth <= this.camera.near + 0.1 ||
+        depth >= this.camera.far - 1.0 ||
+        this.tmpProjNdc.z > 0.9999 ||
+        this.tmpProjNdc.z < -1.0;
+
+      if (!behind && Math.abs(this.tmpProjNdc.x) <= 0.58 && Math.abs(this.tmpProjNdc.y) <= 0.50) {
+        return;
+      }
+
+      if (behind || iter === 2) {
+        this.camRenderTarget.copy(subjectPos);
+        this.camCurrentTarget.copy(subjectPos);
+        this.applyCameraPoseWithRoll(
+          this.camRenderPos,
+          this.camRenderTarget,
+          this.camCurrentRollDeg,
+        );
+        this.camera.updateMatrixWorld();
+        return;
+      }
+
+      const ratioX = Math.abs(this.tmpProjNdc.x) / 0.54;
+      const ratioY = Math.abs(this.tmpProjNdc.y) / 0.46;
+      const excess = Math.max(ratioX, ratioY);
+      const steerAlpha = clamp(1 - 0.92 / Math.max(1.01, excess), 0.25, 1.0);
+      this.camRenderTarget.lerp(subjectPos, steerAlpha);
+      this.camCurrentTarget.lerp(subjectPos, steerAlpha);
+    }
   }
 
   private extractShipBankDeg(quat: THREE.Quaternion, camFwd: THREE.Vector3): number {
@@ -1584,6 +2338,10 @@ export class BattleViewport3D {
   private updateCamera(t: number, dt: number, forceSnap: boolean): void {
     this.impactAberration = 0;
 
+    const isTimeJump =
+      this.lastEvaluatedTimeSec < 0 || Math.abs(t - this.lastEvaluatedTimeSec) > 0.35;
+    this.lastEvaluatedTimeSec = t;
+
     if (this.cameraMode === 'free') {
       this.updateFreeCamera(dt);
       return;
@@ -1592,11 +2350,11 @@ export class BattleViewport3D {
     // Focused ship override in cinematic mode (when user clicks Focus in Battle Scan)
     if (this.focusEntityId && this.log) {
       const idx = this.entityIdToIndex.get(this.focusEntityId);
-      if (idx !== undefined) {
+      if (idx !== undefined && this.resolveEntityPosition(this.focusEntityId, t, this.tmpVec3)) {
         const meta = this.log.entities[idx];
-        const st = this.liveStates[idx];
-        const pos = st.alive ? st.pos : st.lastAlivePos;
-        const dist = Math.max(20, meta.radius * 4.6);
+        const pos = this.tmpVec3;
+        const radius = Math.max(meta.radius, getShipBoundingRadius(meta.hullId, meta.isDrone));
+        const dist = Math.max(20, radius * 4.6);
         const angle = t * 0.28;
         this.camDesiredTarget.copy(pos);
         this.camDesiredPos.set(
@@ -1604,11 +2362,13 @@ export class BattleViewport3D {
           pos.y + dist * 0.36,
           pos.z + Math.sin(angle) * dist,
         );
-        const damp = forceSnap || dt <= 0 ? 1 : 1 - Math.exp(-5.5 * dt);
+        const damp = forceSnap || isTimeJump || dt <= 0 ? 1 : 1 - Math.exp(-5.5 * dt);
         this.camCurrentTarget.lerp(this.camDesiredTarget, damp);
         this.camCurrentPos.lerp(this.camDesiredPos, damp);
         this.camCurrentRollDeg += (0 - this.camCurrentRollDeg) * damp;
-        this.applyCameraPoseWithRoll(this.camCurrentPos, this.camCurrentTarget, this.camCurrentRollDeg);
+        this.camRenderPos.copy(this.camCurrentPos);
+        this.camRenderTarget.copy(this.camCurrentTarget);
+        this.enforceSubjectInFrame(pos, radius);
         return;
       }
     }
@@ -1616,20 +2376,19 @@ export class BattleViewport3D {
     const shot = this.getActiveShot(t);
     if (!shot) return;
 
-    const isCut = forceSnap || shot.id !== this.lastShotId;
+    const isCut = forceSnap || isTimeJump || shot.id !== this.lastShotId;
     this.lastShotId = shot.id;
 
-    // Resolve primary focus entity & position
+    // Resolve primary focus entity & position directly (never relies on live.hasSeenAlive!)
     let focusState: LiveEntityState | null = null;
     let focusMeta: BattleEntityMeta | null = null;
     const primaryPos = this.tmpVec3;
     let hasFocus = false;
     if (shot.focusEntityId) {
       const idx = this.entityIdToIndex.get(shot.focusEntityId);
-      if (idx !== undefined && this.liveStates[idx]?.hasSeenAlive) {
-        focusState = this.liveStates[idx];
+      if (idx !== undefined && this.resolveEntityPosition(shot.focusEntityId, t, primaryPos)) {
+        focusState = this.liveStates[idx] ?? null;
         focusMeta = this.log?.entities[idx] ?? null;
-        primaryPos.copy(focusState.alive ? focusState.pos : focusState.lastAlivePos);
         hasFocus = true;
       }
     }
@@ -1643,7 +2402,7 @@ export class BattleViewport3D {
 
     // Resolve optional secondary entity position
     const secondaryPos = this.tmpVec4;
-    const hasSecondary = this.resolveEntityPosition(shot.secondaryEntityId, secondaryPos);
+    const hasSecondary = this.resolveEntityPosition(shot.secondaryEntityId, t, secondaryPos);
 
     // Shot progress [0..1] with eased progression
     const shotDur = Math.max(0.01, shot.endTime - shot.startTime);
@@ -1668,9 +2427,9 @@ export class BattleViewport3D {
     let oy = THREE.MathUtils.lerp(sy, ey, smoothU);
     let oz = THREE.MathUtils.lerp(sz, ez, smoothU);
 
-    // Default target: primary position + lookOffset
-    this.camDesiredTarget.set(primaryPos.x + lx, primaryPos.y + ly, primaryPos.z + lz);
     let useCustomPos = false;
+    let useCustomTarget = false;
+    let secondaryBiasMaxFrac = 0;
     let trackStiffness = 6.2;
 
     // Default FOV & Roll progression
@@ -1699,22 +2458,22 @@ export class BattleViewport3D {
         ox = THREE.MathUtils.lerp(sx, ex, flyU);
         oy = THREE.MathUtils.lerp(sy, ey, flyU);
         oz = THREE.MathUtils.lerp(sz, ez, flyU);
-        if (hasSecondary && secondaryPos.distanceTo(primaryPos) < 220) {
-          this.camDesiredTarget.lerp(secondaryPos, 0.12);
-        }
+        secondaryBiasMaxFrac = 0.2;
         trackStiffness = 7.5;
         break;
       }
 
       case 'over_shoulder': {
         // Orient camera behind shooter looking past its flank toward secondaryEntityId (or live target)
+        // while analytically keeping the foreground hero ship cleanly inside the lower/side third
+        // (ndcX within [-0.52, 0.52], ndcY within [-0.45, 0.45]).
         const targetVec = this.tmpVec;
         let hasLiveAim = false;
         if (hasSecondary) {
           targetVec.copy(secondaryPos);
           hasLiveAim = true;
         } else if (focusState?.targetId) {
-          hasLiveAim = this.resolveEntityPosition(focusState.targetId, targetVec);
+          hasLiveAim = this.resolveEntityPosition(focusState.targetId, t, targetVec);
         }
 
         const aimDir = this.tmpVec2;
@@ -1736,12 +2495,19 @@ export class BattleViewport3D {
         const offsetDotFlank = sx * this.tmpHorizRight.x + sz * this.tmpHorizRight.z;
         const flankSign = offsetDotFlank < 0 ? -1 : 1;
 
-        const startHoriz = Math.max(12, Math.hypot(sx, sz));
-        const endHoriz = Math.max(10, Math.hypot(ex, ez));
-        const behindDist = THREE.MathUtils.lerp(startHoriz * 0.9, endHoriz * 0.78, smoothU);
+        const shipRadius = focusMeta
+          ? Math.max(focusMeta.radius, getShipBoundingRadius(focusMeta.hullId, focusMeta.isDrone))
+          : 8;
+        const startHoriz = Math.max(shipRadius * 2.8, Math.hypot(sx, sz));
+        const endHoriz = Math.max(shipRadius * 2.5, Math.hypot(ex, ez));
+        const behindDist = THREE.MathUtils.lerp(startHoriz * 0.92, endHoriz * 0.82, smoothU);
         const lateralDist =
-          THREE.MathUtils.lerp(startHoriz * 0.42, endHoriz * 0.56, smoothU) * flankSign;
-        const aboveDist = THREE.MathUtils.lerp(sy, ey, smoothU);
+          THREE.MathUtils.lerp(startHoriz * 0.34, endHoriz * 0.4, smoothU) * flankSign;
+        const aboveDist = clamp(
+          THREE.MathUtils.lerp(sy, ey, smoothU),
+          shipRadius * 0.45,
+          behindDist * 0.42,
+        );
 
         this.camDesiredPos
           .copy(primaryPos)
@@ -1749,34 +2515,69 @@ export class BattleViewport3D {
           .addScaledVector(this.tmpHorizRight, lateralDist)
           .addScaledVector(WORLD_UP, aboveDist);
 
-        // Aim past the shooter's flank so the shooter fills a dramatic foreground third
-        this.camDesiredTarget
-          .copy(primaryPos)
-          .addScaledVector(aimDir, Math.max(20, behindDist * 1.15))
-          .addScaledVector(this.tmpHorizRight, lateralDist * 0.22)
-          .addScaledVector(WORLD_UP, Math.max(1.2, ly * 0.35));
-
-        if (hasLiveAim && targetVec.distanceTo(primaryPos) < 260) {
-          this.camDesiredTarget.lerp(targetVec, 0.22);
+        // Enforce close-up hull clearance before projective framing computation
+        const shoulderMinClear = shipRadius * 2.4;
+        this.tmpBiasDirSubj.subVectors(this.camDesiredPos, primaryPos);
+        const rawCamDist = this.tmpBiasDirSubj.length();
+        if (rawCamDist < shoulderMinClear) {
+          if (rawCamDist < 1e-4) {
+            this.tmpBiasDirSubj.set(0, 0.35, 1).normalize();
+          } else {
+            this.tmpBiasDirSubj.multiplyScalar(1 / rawCamDist);
+          }
+          this.camDesiredPos.copy(primaryPos).addScaledVector(this.tmpBiasDirSubj, shoulderMinClear);
         }
 
+        // Projective rule-of-thirds target: place foreground hero ship at (~ -flankSign*0.32, -0.18) NDC
+        // while aiming past its flank toward the enemy engagement (strictly bounded within [-0.44, 0.44] x [-0.36, 0.36]).
+        this.tmpBiasDirSubj.subVectors(primaryPos, this.camDesiredPos);
+        const distToSubj = Math.max(1, this.tmpBiasDirSubj.length());
+        this.tmpBiasDirSubj.multiplyScalar(1 / distToSubj);
+
+        const shoulderRefUp = Math.abs(this.tmpBiasDirSubj.y) > 0.992 ? WORLD_FORWARD : WORLD_UP;
+        this.tmpBasisRight.crossVectors(this.tmpBiasDirSubj, shoulderRefUp).normalize();
+        this.tmpBasisUp.crossVectors(this.tmpBasisRight, this.tmpBiasDirSubj).normalize();
+
+        const halfVRad = THREE.MathUtils.degToRad(desiredFov * 0.5);
+        const tanHalfV = Math.tan(halfVRad);
+        const aspect = Math.max(0.5, this.camera.aspect || this.width / Math.max(1, this.height));
+        const tanHalfH = tanHalfV * aspect;
+
+        // Base shoulder look-past shifts (+flankSign puts ship in -flankSign third; +up puts ship in lower third)
+        let normShiftX = flankSign * 0.32;
+        let normShiftY = 0.18;
+
+        if (hasLiveAim) {
+          this.tmpBiasDirSec.subVectors(targetVec, this.camDesiredPos).normalize();
+          const secFwd = this.tmpBiasDirSec.dot(this.tmpBiasDirSubj);
+          if (secFwd > 0.1) {
+            const secNdcX =
+              this.tmpBiasDirSec.dot(this.tmpBasisRight) / Math.max(0.15, secFwd * tanHalfH);
+            const secNdcY =
+              this.tmpBiasDirSec.dot(this.tmpBasisUp) / Math.max(0.15, secFwd * tanHalfV);
+            normShiftX = clamp(normShiftX + clamp(secNdcX, -1, 1) * 0.14, -0.44, 0.44);
+            normShiftY = clamp(normShiftY + clamp(secNdcY, -1, 1) * 0.12, -0.34, 0.36);
+          }
+        }
+
+        this.camDesiredTarget
+          .copy(primaryPos)
+          .addScaledVector(this.tmpBasisRight, normShiftX * tanHalfH * distToSubj)
+          .addScaledVector(this.tmpBasisUp, normShiftY * tanHalfV * distToSubj);
+
         useCustomPos = true;
+        useCustomTarget = true;
         trackStiffness = 7.2;
         break;
       }
 
       case 'whip_pan': {
-        // Battlestar Galactica rapid telephoto whip pan across [whipTime - 0.18, whipTime + 0.32]
-        const whipTime = shot.whipTime ?? shot.startTime + shotDur * 0.45;
-        const whipStart = whipTime - 0.18;
-        const whipEnd = whipTime + 0.32;
-        const whipProgress = clamp((t - whipStart) / Math.max(0.05, whipEnd - whipStart), 0, 1);
-        const whipEase = cubicEaseInOut(whipProgress);
-        const whipImpulse = Math.sin(whipProgress * Math.PI);
+        // Battlestar Galactica rapid telephoto whip pan bounded cleanly inside u in [0.35, 0.65]
+        const { whipProgress, whipEase, whipImpulse } = this.computeWhipPanTiming(shot, t);
 
         const whipDest = this.tmpVec;
         const hasWhipDest =
-          this.resolveEntityPosition(shot.whipToEntityId, whipDest) ||
+          this.resolveEntityPosition(shot.whipToEntityId, t, whipDest) ||
           (hasSecondary && (whipDest.copy(secondaryPos), true));
 
         // Camera stays near the firing ship's vantage while rapidly panning & snapping zoom onto target
@@ -1785,16 +2586,69 @@ export class BattleViewport3D {
           this.camDesiredPos.y += whipImpulse * 1.4;
         }
 
-        if (hasWhipDest) {
-          this.tmpVec2.set(primaryPos.x + lx, primaryPos.y + ly, primaryPos.z + lz);
-          this.camDesiredTarget.lerpVectors(this.tmpVec2, whipDest, whipEase);
-        }
-
         desiredFov = THREE.MathUtils.lerp(startFov, endFov, whipEase);
         desiredRollDeg =
           THREE.MathUtils.lerp(startRoll, endRoll, whipEase) + whipImpulse * 3.4;
 
+        this.applyClampedLookOffset(
+          this.camDesiredPos,
+          primaryPos,
+          lx,
+          ly,
+          lz,
+          startFov,
+          0.22,
+          this.tmpVec2,
+        );
+
+        if (hasWhipDest) {
+          if (whipEase <= 0.001) {
+            this.camDesiredTarget.copy(this.tmpVec2);
+          } else if (whipEase >= 0.999) {
+            this.camDesiredTarget.copy(whipDest);
+          } else {
+            // Spherical angular interpolation so near-to-far whips sweep at natural telephoto angular speed
+            this.tmpWhipFromDir.subVectors(this.tmpVec2, this.camDesiredPos);
+            const dA = Math.max(1, this.tmpWhipFromDir.length());
+            this.tmpWhipFromDir.multiplyScalar(1 / dA);
+
+            this.tmpWhipToDir.subVectors(whipDest, this.camDesiredPos);
+            const dB = Math.max(1, this.tmpWhipToDir.length());
+            this.tmpWhipToDir.multiplyScalar(1 / dB);
+
+            const dot = clamp(this.tmpWhipFromDir.dot(this.tmpWhipToDir), -1, 1);
+            const omega = Math.acos(dot);
+            const distLerp = THREE.MathUtils.lerp(dA, dB, whipEase);
+
+            if (omega < 1e-4) {
+              this.camDesiredTarget
+                .copy(this.camDesiredPos)
+                .addScaledVector(this.tmpWhipToDir, distLerp);
+            } else if (omega > Math.PI - 1e-3) {
+              this.tmpWhipQuat.setFromAxisAngle(WORLD_UP, omega * whipEase);
+              this.tmpWhipFromDir.applyQuaternion(this.tmpWhipQuat);
+              this.camDesiredTarget
+                .copy(this.camDesiredPos)
+                .addScaledVector(this.tmpWhipFromDir, distLerp);
+            } else {
+              const sinO = Math.sin(omega);
+              const wA = Math.sin((1 - whipEase) * omega) / sinO;
+              const wB = Math.sin(whipEase * omega) / sinO;
+              this.tmpWhipFromDir
+                .multiplyScalar(wA)
+                .addScaledVector(this.tmpWhipToDir, wB)
+                .normalize();
+              this.camDesiredTarget
+                .copy(this.camDesiredPos)
+                .addScaledVector(this.tmpWhipFromDir, distLerp);
+            }
+          }
+        } else {
+          this.camDesiredTarget.copy(this.tmpVec2);
+        }
+
         useCustomPos = true;
+        useCustomTarget = true;
         trackStiffness = whipProgress > 0.001 && whipProgress < 0.999 ? 24.0 : 9.5;
         break;
       }
@@ -1807,9 +2661,7 @@ export class BattleViewport3D {
         const rz = ox * sin + oz * cos;
         ox = rx;
         oz = rz;
-        if (hasSecondary && secondaryPos.distanceTo(primaryPos) < 210) {
-          this.camDesiredTarget.lerp(secondaryPos, 0.16);
-        }
+        secondaryBiasMaxFrac = 0.22;
         trackStiffness = 8.5;
         break;
       }
@@ -1822,9 +2674,7 @@ export class BattleViewport3D {
         const rz = ox * sin + oz * cos;
         ox = rx;
         oz = rz;
-        if (hasSecondary && secondaryPos.distanceTo(primaryPos) < 190) {
-          this.camDesiredTarget.lerp(secondaryPos, 0.2);
-        }
+        secondaryBiasMaxFrac = 0.26;
         trackStiffness = 9.0;
         break;
       }
@@ -1837,9 +2687,7 @@ export class BattleViewport3D {
         const rz = ox * sin + oz * cos;
         ox = rx;
         oz = rz;
-        if (hasSecondary && secondaryPos.distanceTo(primaryPos) < 230) {
-          this.camDesiredTarget.lerp(secondaryPos, 0.18);
-        }
+        secondaryBiasMaxFrac = 0.24;
         break;
       }
 
@@ -1864,6 +2712,8 @@ export class BattleViewport3D {
           oy = sy * (0.95 - u * 0.12);
           oz = (sx * sin + sz * cos) * zoom;
         }
+        // Keep focus cleanly locked onto the dying ship / 3D fracturing wreckage centroid
+        secondaryBiasMaxFrac = 0;
         trackStiffness = 7.5;
         break;
       }
@@ -1914,9 +2764,7 @@ export class BattleViewport3D {
         ox = rx;
         oz = rz;
         oy += Math.sin(u * Math.PI) * 4.5;
-        if (hasSecondary && secondaryPos.distanceTo(primaryPos) < 220) {
-          this.camDesiredTarget.lerp(secondaryPos, 0.16);
-        }
+        secondaryBiasMaxFrac = 0.22;
         break;
       }
 
@@ -1929,9 +2777,7 @@ export class BattleViewport3D {
         const rz = ox * sin + oz * cos;
         ox = rx;
         oz = rz;
-        if (hasSecondary && secondaryPos.distanceTo(primaryPos) < 190) {
-          this.camDesiredTarget.lerp(secondaryPos, 0.2);
-        }
+        secondaryBiasMaxFrac = 0.24;
         break;
       }
     }
@@ -1940,17 +2786,17 @@ export class BattleViewport3D {
       this.camDesiredPos.set(primaryPos.x + ox, primaryPos.y + oy, primaryPos.z + oz);
     }
 
-    // Enforce safe close-up clearance (>= radius * 2.4) on bow_flyby & over_shoulder so lenses never clip hulls/engines
+    // Enforce safe hull clearance (>= radius * 2.4 on close-up bow_flyby & over_shoulder; >= radius * 1.65 on all focused shots)
     let minCloseClearance = 0;
-    if (
-      focusMeta &&
-      (shot.shotType === 'bow_flyby' || shot.shotType === 'over_shoulder')
-    ) {
+    if (focusMeta) {
       const shipRadius = Math.max(
         focusMeta.radius,
         getShipBoundingRadius(focusMeta.hullId, focusMeta.isDrone),
       );
-      minCloseClearance = shipRadius * 2.4;
+      minCloseClearance =
+        shot.shotType === 'bow_flyby' || shot.shotType === 'over_shoulder'
+          ? shipRadius * 2.4
+          : Math.max(4.0, shipRadius * 1.65);
       this.tmpVec.subVectors(this.camDesiredPos, primaryPos);
       const dist = this.tmpVec.length();
       if (dist < minCloseClearance) {
@@ -1960,6 +2806,34 @@ export class BattleViewport3D {
           this.tmpVec.multiplyScalar(1 / dist);
         }
         this.camDesiredPos.copy(primaryPos).addScaledVector(this.tmpVec, minCloseClearance);
+      }
+    }
+
+    // Compute look target safely using angular clamping relative to actual camera distance & FOV
+    if (!useCustomTarget) {
+      if (hasFocus) {
+        this.applyClampedLookOffset(
+          this.camDesiredPos,
+          primaryPos,
+          lx,
+          ly,
+          lz,
+          desiredFov,
+          0.24,
+          this.camDesiredTarget,
+        );
+        if (hasSecondary && secondaryBiasMaxFrac > 0) {
+          this.biasLookTargetSafely(
+            this.camDesiredPos,
+            primaryPos,
+            secondaryPos,
+            secondaryBiasMaxFrac,
+            desiredFov,
+            this.camDesiredTarget,
+          );
+        }
+      } else {
+        this.camDesiredTarget.set(primaryPos.x + lx, primaryPos.y + ly, primaryPos.z + lz);
       }
     }
 
@@ -1973,7 +2847,7 @@ export class BattleViewport3D {
       desiredRollDeg += this.extractShipBankDeg(focusState.quat, this.tmpVec) * 0.22;
     }
 
-    // Snap immediately on shot cut or seek(t); otherwise smooth damped tracking
+    // Snap immediately on shot cut or seek(t) time jump; otherwise smooth damped tracking
     if (isCut || dt <= 0) {
       this.camCurrentPos.copy(this.camDesiredPos);
       this.camCurrentTarget.copy(this.camDesiredTarget);
@@ -2060,7 +2934,13 @@ export class BattleViewport3D {
       this.camRenderTarget.addScaledVector(this.tmpShakeOffset, 0.35);
     }
 
-    this.applyCameraPoseWithRoll(this.camRenderPos, this.camRenderTarget, this.camCurrentRollDeg);
+    // 3. Final mathematical NDC frustum guarantee for focused shots
+    const resolvedSubject = this.resolveEffectiveSubject(shot, t, this.tmpSubjectPos);
+    if (resolvedSubject.hasSubject && resolvedSubject.enforce) {
+      this.enforceSubjectInFrame(this.tmpSubjectPos, resolvedSubject.radius);
+    } else {
+      this.applyCameraPoseWithRoll(this.camRenderPos, this.camRenderTarget, this.camCurrentRollDeg);
+    }
   }
 
   private updateSpeedDust(t: number, dt: number, snapCamera: boolean): void {
@@ -2171,12 +3051,9 @@ export class BattleViewport3D {
 
   private updateFreeCamera(dt: number): void {
     if (this.focusEntityId && this.log) {
-      const idx = this.entityIdToIndex.get(this.focusEntityId);
-      if (idx !== undefined && this.liveStates[idx]?.hasSeenAlive) {
-        const st = this.liveStates[idx];
-        const target = st.alive ? st.pos : st.lastAlivePos;
+      if (this.resolveEntityPosition(this.focusEntityId, this.timeSec, this.tmpPosA)) {
         const damp = dt > 0 ? 1 - Math.exp(-8 * dt) : 1;
-        this.freeTarget.lerp(target, damp);
+        this.freeTarget.lerp(this.tmpPosA, damp);
       }
     }
 
@@ -2268,7 +3145,7 @@ export class BattleViewport3D {
         this.timeSec - meta.deathTime <= RECENT_DEATH_MARKER_WINDOW;
 
       if (!st.alive && !recentlyDead && !isSelected) continue;
-      if (!st.hasSeenAlive && !isSelected) continue;
+      if (this.timeSec < meta.spawnTime && !isSelected) continue;
 
       if (meta.isDrone && !isSelected) {
         if (!st.alive) continue;
@@ -2305,7 +3182,12 @@ export class BattleViewport3D {
     height: number,
     focalPx: number,
   ): ProjectedShipMarker {
-    const worldPos = st.alive ? st.pos : st.lastAlivePos;
+    const worldPos = this.tmpPosA;
+    if (st.alive) {
+      worldPos.copy(st.pos);
+    } else if (!this.resolveEntityPosition(meta.id, this.timeSec, worldPos)) {
+      worldPos.copy(st.lastAlivePos);
+    }
 
     this.tmpVec.subVectors(worldPos, this.camera.position);
     const dist = this.tmpVec.length();
@@ -2417,10 +3299,18 @@ export class BattleViewport3D {
     canvas.removeEventListener('contextmenu', this.handleContextMenuBound);
 
     this.clearBattleScene();
+    this.scene.remove(this.hullDamage.group);
+    this.hullDamage.dispose();
     this.environment.dispose();
     this.vfx.dispose();
     this.shipFactory.dispose();
     this.disposeComposer();
+
+    for (let i = 0; i < this.combatLights.length; i++) {
+      this.scene.remove(this.combatLights[i]);
+      this.combatLights[i].dispose();
+    }
+    this.combatLights.length = 0;
 
     this.scene.remove(this.speedDustLines);
     this.speedDustGeo.dispose();
