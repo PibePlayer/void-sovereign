@@ -4,6 +4,7 @@ import { OutputPass } from 'three/examples/jsm/postprocessing/OutputPass.js';
 import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js';
 import { ShaderPass } from 'three/examples/jsm/postprocessing/ShaderPass.js';
 import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPass.js';
+import { getRecommendedPixelRatioCap, isMobileOrTouchDevice } from '../core/mobile';
 import {
   BattleEntityMeta,
   BattleEvent,
@@ -320,14 +321,20 @@ export class BattleViewport3D {
   private camCurrentRollDeg = 0;
   private impactAberration = 0;
 
-  // Free camera orbit/pan state
+  // Free camera orbit/pan/multi-touch state
   private readonly freeTarget = new THREE.Vector3(0, 0, 0);
   private freeYaw = 0;
   private freePitch = 0.36;
   private freeDistance = 260;
-  private dragMode: 'none' | 'orbit' | 'pan' = 'none';
+  private dragMode: 'none' | 'orbit' | 'pan' | 'pinch' = 'none';
   private lastPointerX = 0;
   private lastPointerY = 0;
+  private readonly activePointers = new Map<number, { x: number; y: number }>();
+  private pinchPrevDist = 0;
+  private pinchPrevMidX = 0;
+  private pinchPrevMidY = 0;
+  private readonly isMobileDevice: boolean;
+  private contextLost = false;
 
   // Export WebM state
   private activeExport: ExportJob | null = null;
@@ -386,13 +393,17 @@ export class BattleViewport3D {
   private readonly handlePointerUpBound: (e: PointerEvent) => void;
   private readonly handleWheelBound: (e: WheelEvent) => void;
   private readonly handleContextMenuBound: (e: MouseEvent) => void;
+  private readonly handleOrientationResizeBound: () => void;
+  private readonly handleContextLostBound: (e: Event) => void;
+  private readonly handleContextRestoredBound: () => void;
 
   constructor(container: HTMLElement, callbacks?: BattleViewportCallbacks) {
     this.container = container;
     this.callbacks = callbacks ?? {};
+    this.isMobileDevice = isMobileOrTouchDevice();
 
-    this.width = Math.max(1, container.clientWidth || 1280);
-    this.height = Math.max(1, container.clientHeight || 720);
+    this.width = Math.max(1, container.clientWidth || window.innerWidth || 1280);
+    this.height = Math.max(1, container.clientHeight || window.innerHeight || 720);
 
     this.scene = new THREE.Scene();
     this.scene.background = new THREE.Color('#04070e');
@@ -402,12 +413,13 @@ export class BattleViewport3D {
     this.camera.lookAt(this.camCurrentTarget);
 
     this.renderer = new THREE.WebGLRenderer({
-      antialias: true,
+      antialias: !this.isMobileDevice,
       powerPreference: 'high-performance',
       preserveDrawingBuffer: true,
     });
     this.renderer.setSize(this.width, this.height, false);
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    const initialDprCap = getRecommendedPixelRatioCap(this.quality, this.isMobileDevice);
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, initialDprCap));
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 1.04;
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
@@ -469,12 +481,33 @@ export class BattleViewport3D {
         e.preventDefault();
       }
     };
+    this.handleOrientationResizeBound = () => {
+      this.handleResize();
+    };
+    this.handleContextLostBound = (e: Event) => {
+      e.preventDefault();
+      this.contextLost = true;
+    };
+    this.handleContextRestoredBound = () => {
+      this.contextLost = false;
+      this.postProcessingBroken = false;
+      this.initPostProcessing();
+      this.handleResize();
+      if (this.log) {
+        this.renderScene();
+      }
+    };
 
     canvas.addEventListener('pointerdown', this.handlePointerDownBound);
     window.addEventListener('pointermove', this.handlePointerMoveBound);
     window.addEventListener('pointerup', this.handlePointerUpBound);
+    window.addEventListener('pointercancel', this.handlePointerUpBound);
     canvas.addEventListener('wheel', this.handleWheelBound, { passive: false });
     canvas.addEventListener('contextmenu', this.handleContextMenuBound);
+    window.addEventListener('orientationchange', this.handleOrientationResizeBound);
+    window.addEventListener('resize', this.handleOrientationResizeBound);
+    canvas.addEventListener('webglcontextlost', this.handleContextLostBound, false);
+    canvas.addEventListener('webglcontextrestored', this.handleContextRestoredBound, false);
 
     if (typeof window !== 'undefined') {
       (window as unknown as { __voidSovereignViewport?: BattleViewport3D }).__voidSovereignViewport =
@@ -996,7 +1029,7 @@ export class BattleViewport3D {
     if (this.quality === q) return;
     this.quality = q;
 
-    const dprCap = q === 'low' ? 1 : q === 'medium' ? 1.5 : 2;
+    const dprCap = getRecommendedPixelRatioCap(q, this.isMobileDevice);
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, dprCap));
     this.hullDamage.setQuality(q);
     this.vfx.setQuality(q);
@@ -1037,7 +1070,7 @@ export class BattleViewport3D {
     }
   }
 
-  public pickShipAt(clientX: number, clientY: number): string | null {
+  public pickShipAt(clientX: number, clientY: number, extraTolerancePx = 0): string | null {
     if (!this.log || this.liveStates.length === 0) return null;
 
     const rect = this.renderer.domElement.getBoundingClientRect();
@@ -1059,7 +1092,8 @@ export class BattleViewport3D {
     let rayBestDroneId: string | null = null;
     let rayBestDroneDist = Infinity;
 
-    // 2. Nearest projected screen-space marker snap within 30px
+    // 2. Nearest projected screen-space marker snap (wider tolerance on touch screens)
+    const snapRadiusPx = PICK_SNAP_RADIUS_PX + Math.max(0, extraTolerancePx);
     let snapBestId: string | null = null;
     let snapBestScore = Infinity;
 
@@ -1106,13 +1140,13 @@ export class BattleViewport3D {
         }
       }
 
-      // Projected screen-space distance test (30px snap radius)
+      // Projected screen-space distance test
       this.tmpVec2.copy(worldPos).project(this.camera);
       if (this.tmpVec2.z >= -1 && this.tmpVec2.z <= 1) {
         const sx = (this.tmpVec2.x * 0.5 + 0.5) * rect.width;
         const sy = (-this.tmpVec2.y * 0.5 + 0.5) * rect.height;
         const pxDist = Math.hypot(sx - localX, sy - localY);
-        if (pxDist <= PICK_SNAP_RADIUS_PX) {
+        if (pxDist <= snapRadiusPx) {
           // Slight preference for non-drone capital/line ships when clustered with drones
           const score = pxDist + (meta.isDrone ? 6.0 : 0);
           if (score < snapBestScore) {
@@ -3077,6 +3111,17 @@ export class BattleViewport3D {
 
   private onPointerDown(e: PointerEvent): void {
     if (this.cameraMode !== 'free') return;
+    this.activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+    if (this.activePointers.size >= 2) {
+      const pts = Array.from(this.activePointers.values());
+      this.dragMode = 'pinch';
+      this.pinchPrevDist = Math.max(8, Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y));
+      this.pinchPrevMidX = (pts[0].x + pts[1].x) * 0.5;
+      this.pinchPrevMidY = (pts[0].y + pts[1].y) * 0.5;
+      return;
+    }
+
     this.lastPointerX = e.clientX;
     this.lastPointerY = e.clientY;
 
@@ -3084,13 +3129,48 @@ export class BattleViewport3D {
       this.dragMode = 'pan';
       // Panning detaches from focused entity so user can roam freely
       this.focusEntityId = null;
-    } else if (e.button === 0) {
+    } else if (e.button === 0 || e.pointerType === 'touch') {
       this.dragMode = 'orbit';
     }
   }
 
   private onPointerMove(e: PointerEvent): void {
-    if (this.cameraMode !== 'free' || this.dragMode === 'none') return;
+    if (this.cameraMode !== 'free') return;
+
+    if (this.activePointers.has(e.pointerId)) {
+      this.activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    }
+
+    if (this.dragMode === 'pinch' && this.activePointers.size >= 2) {
+      const pts = Array.from(this.activePointers.values());
+      const currDist = Math.max(8, Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y));
+      const midX = (pts[0].x + pts[1].x) * 0.5;
+      const midY = (pts[0].y + pts[1].y) * 0.5;
+
+      // Two-finger pinch to zoom
+      const ratio = this.pinchPrevDist / currDist;
+      this.freeDistance = clamp(this.freeDistance * ratio, 12, 950);
+
+      // Two-finger drag to pan
+      const panDx = midX - this.pinchPrevMidX;
+      const panDy = midY - this.pinchPrevMidY;
+      if (Math.hypot(panDx, panDy) > 0.5) {
+        this.focusEntityId = null;
+        const panScale = this.freeDistance * 0.0015;
+        this.camera.getWorldDirection(this.tmpCamForward);
+        this.tmpCamRight.crossVectors(this.tmpCamForward, this.camera.up).normalize();
+        this.tmpCamUp.crossVectors(this.tmpCamRight, this.tmpCamForward).normalize();
+        this.freeTarget.addScaledVector(this.tmpCamRight, -panDx * panScale);
+        this.freeTarget.addScaledVector(this.tmpCamUp, panDy * panScale);
+      }
+
+      this.pinchPrevDist = currDist;
+      this.pinchPrevMidX = midX;
+      this.pinchPrevMidY = midY;
+      return;
+    }
+
+    if (this.dragMode === 'none') return;
 
     const dx = e.clientX - this.lastPointerX;
     const dy = e.clientY - this.lastPointerY;
@@ -3110,8 +3190,18 @@ export class BattleViewport3D {
     }
   }
 
-  private onPointerUp(_e: PointerEvent): void {
-    this.dragMode = 'none';
+  private onPointerUp(e: PointerEvent): void {
+    this.activePointers.delete(e.pointerId);
+    if (this.activePointers.size === 1 && this.cameraMode === 'free') {
+      const remaining = Array.from(this.activePointers.values())[0];
+      this.lastPointerX = remaining.x;
+      this.lastPointerY = remaining.y;
+      this.dragMode = 'orbit';
+      return;
+    }
+    if (this.activePointers.size === 0) {
+      this.dragMode = 'none';
+    }
   }
 
   private onWheel(e: WheelEvent): void {
@@ -3264,6 +3354,7 @@ export class BattleViewport3D {
   }
 
   private renderScene(): void {
+    if (this.contextLost) return;
     if (this.composer && !this.postProcessingBroken && this.quality !== 'low') {
       try {
         this.composer.render();
@@ -3295,8 +3386,14 @@ export class BattleViewport3D {
     canvas.removeEventListener('pointerdown', this.handlePointerDownBound);
     window.removeEventListener('pointermove', this.handlePointerMoveBound);
     window.removeEventListener('pointerup', this.handlePointerUpBound);
+    window.removeEventListener('pointercancel', this.handlePointerUpBound);
     canvas.removeEventListener('wheel', this.handleWheelBound);
     canvas.removeEventListener('contextmenu', this.handleContextMenuBound);
+    window.removeEventListener('orientationchange', this.handleOrientationResizeBound);
+    window.removeEventListener('resize', this.handleOrientationResizeBound);
+    canvas.removeEventListener('webglcontextlost', this.handleContextLostBound);
+    canvas.removeEventListener('webglcontextrestored', this.handleContextRestoredBound);
+    this.activePointers.clear();
 
     this.clearBattleScene();
     this.scene.remove(this.hullDamage.group);

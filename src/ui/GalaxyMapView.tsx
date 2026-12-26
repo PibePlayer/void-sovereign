@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowRight,
@@ -9,13 +9,18 @@ import {
   FlaskConical,
   Hammer,
   Home,
+  Layers,
   LogOut,
+  Map as MapIcon,
   Navigation,
+  RotateCcw,
   Send,
   Settings,
   Shield,
   Trophy,
   Wrench,
+  ZoomIn,
+  ZoomOut,
 } from 'lucide-react';
 import { FACTIONS, HULLS, TECH_TREE, WEAPONS } from '../core/data/catalog';
 import {
@@ -87,6 +92,30 @@ export const GalaxyMapView: React.FC<GalaxyMapViewProps> = ({
     player.fleets[0]?.planetId ?? null,
   );
   const [moveMode, setMoveMode] = useState<boolean>(false);
+  const [mobileTab, setMobileTab] = useState<'map' | 'fleets' | 'intel'>('map');
+  const [mapZoom, setMapZoom] = useState<number>(1);
+  const [mapPan, setMapPan] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
+  const mapSvgRef = useRef<SVGSVGElement | null>(null);
+  const mapPointersRef = useRef<Map<number, { x: number; y: number }>>(new Map());
+  const mapGestureRef = useRef<{
+    mode: 'none' | 'pan' | 'pinch';
+    startX: number;
+    startY: number;
+    startPanX: number;
+    startPanY: number;
+    startDist: number;
+    startZoom: number;
+    moved: boolean;
+  }>({
+    mode: 'none',
+    startX: 0,
+    startY: 0,
+    startPanX: 0,
+    startPanY: 0,
+    startDist: 0,
+    startZoom: 1,
+    moved: false,
+  });
 
   // Per-turn draft state
   const [draftOrders, setDraftOrders] = useState<Record<string, FleetOrder>>(() => {
@@ -257,7 +286,111 @@ export const GalaxyMapView: React.FC<GalaxyMapViewProps> = ({
     });
   };
 
+  const clampPan = (x: number, y: number, zoom: number) => {
+    const maxOffsetX = Math.max(0, (1000 - 1000 / zoom) * 0.65);
+    const maxOffsetY = Math.max(0, (600 - 600 / zoom) * 0.65);
+    return {
+      x: Math.max(-maxOffsetX, Math.min(maxOffsetX, x)),
+      y: Math.max(-maxOffsetY, Math.min(maxOffsetY, y)),
+    };
+  };
+
+  const adjustMapZoom = (delta: number) => {
+    setMapZoom((prev) => {
+      const next = Math.max(1, Math.min(2.6, Number((prev + delta).toFixed(2))));
+      setMapPan((p) => clampPan(p.x, p.y, next));
+      return next;
+    });
+  };
+
+  const resetMapView = () => {
+    setMapZoom(1);
+    setMapPan({ x: 0, y: 0 });
+  };
+
+  const handleMapPointerDown = (e: React.PointerEvent<SVGSVGElement>) => {
+    mapPointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    const g = mapGestureRef.current;
+    if (mapPointersRef.current.size >= 2) {
+      const pts = Array.from(mapPointersRef.current.values());
+      g.mode = 'pinch';
+      g.startDist = Math.max(12, Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y));
+      g.startZoom = mapZoom;
+      g.startX = (pts[0].x + pts[1].x) * 0.5;
+      g.startY = (pts[0].y + pts[1].y) * 0.5;
+      g.startPanX = mapPan.x;
+      g.startPanY = mapPan.y;
+      g.moved = true;
+    } else if (e.pointerType === 'touch' || e.button === 0) {
+      g.mode = 'pan';
+      g.startX = e.clientX;
+      g.startY = e.clientY;
+      g.startPanX = mapPan.x;
+      g.startPanY = mapPan.y;
+      g.moved = false;
+    }
+  };
+
+  const handleMapPointerMove = (e: React.PointerEvent<SVGSVGElement>) => {
+    if (!mapPointersRef.current.has(e.pointerId)) return;
+    mapPointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    const svg = mapSvgRef.current;
+    if (!svg) return;
+    const rect = svg.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+
+    const g = mapGestureRef.current;
+    if (g.mode === 'pinch' && mapPointersRef.current.size >= 2) {
+      const pts = Array.from(mapPointersRef.current.values());
+      const dist = Math.max(12, Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y));
+      const nextZoom = Math.max(1, Math.min(2.6, g.startZoom * (dist / g.startDist)));
+      const midX = (pts[0].x + pts[1].x) * 0.5;
+      const midY = (pts[0].y + pts[1].y) * 0.5;
+      const scaleX = 1000 / nextZoom / rect.width;
+      const scaleY = 600 / nextZoom / rect.height;
+      setMapZoom(nextZoom);
+      setMapPan(
+        clampPan(
+          g.startPanX - (midX - g.startX) * scaleX,
+          g.startPanY - (midY - g.startY) * scaleY,
+          nextZoom,
+        ),
+      );
+      g.moved = true;
+    } else if (g.mode === 'pan' && mapZoom > 1.01) {
+      const dx = e.clientX - g.startX;
+      const dy = e.clientY - g.startY;
+      if (Math.hypot(dx, dy) > 6) {
+        g.moved = true;
+      }
+      if (g.moved) {
+        const scaleX = 1000 / mapZoom / rect.width;
+        const scaleY = 600 / mapZoom / rect.height;
+        setMapPan(clampPan(g.startPanX - dx * scaleX, g.startPanY - dy * scaleY, mapZoom));
+      }
+    }
+  };
+
+  const handleMapPointerUp = (e: React.PointerEvent<SVGSVGElement>) => {
+    mapPointersRef.current.delete(e.pointerId);
+    if (mapPointersRef.current.size === 0) {
+      mapGestureRef.current.mode = 'none';
+      window.setTimeout(() => {
+        mapGestureRef.current.moved = false;
+      }, 0);
+    }
+  };
+
+  const mapViewBox = useMemo(() => {
+    const vbW = 1000 / mapZoom;
+    const vbH = 600 / mapZoom;
+    const vbX = (1000 - vbW) * 0.5 + mapPan.x;
+    const vbY = (600 - vbH) * 0.5 + mapPan.y;
+    return `${vbX.toFixed(1)} ${vbY.toFixed(1)} ${vbW.toFixed(1)} ${vbH.toFixed(1)}`;
+  }, [mapZoom, mapPan]);
+
   const handlePlanetClick = (planet: Planet) => {
+    if (mapGestureRef.current.moved) return;
     click();
     setSelectedPlanetId(planet.id);
 
@@ -498,10 +631,10 @@ export const GalaxyMapView: React.FC<GalaxyMapViewProps> = ({
         </div>
       </header>
 
-      {/* Main 3-Column CIC Workspace */}
-      <div className="galaxy-workspace">
+      {/* Main 3-Column CIC Workspace (switches cleanly to active mobile tab on <=900px) */}
+      <div className="galaxy-workspace" data-mobile-tab={mobileTab}>
         {/* LEFT DOCK: 4 Fleets & Orders */}
-        <aside className="cic-dock">
+        <aside className="cic-dock cic-dock-left">
           <div className="panel-header">
             <h2 className="panel-title">Flotas de Combate (4)</h2>
             <span className="badge badge-cyan mono">
@@ -595,7 +728,13 @@ export const GalaxyMapView: React.FC<GalaxyMapViewProps> = ({
                           disabled={selectedFleetEffectiveShips <= 0}
                           onClick={() => {
                             click();
-                            setMoveMode((m) => !m);
+                            setMoveMode((m) => {
+                              const next = !m;
+                              if (next && typeof window !== 'undefined' && window.innerWidth <= 900) {
+                                setMobileTab('map');
+                              }
+                              return next;
+                            });
                           }}
                         >
                           <Navigation size={13} />
@@ -755,7 +894,48 @@ export const GalaxyMapView: React.FC<GalaxyMapViewProps> = ({
 
         {/* CENTER: Interactive SVG Star Map */}
         <section className="galaxy-map-stage" aria-label="Mapa Estelar Interactivo">
-          <svg className="galaxy-svg" viewBox="0 0 1000 600" preserveAspectRatio="xMidYMid meet">
+          <div className="galaxy-zoom-controls" aria-label="Zoom del mapa">
+            <button
+              type="button"
+              className="btn btn-icon btn-sm"
+              onClick={() => adjustMapZoom(0.35)}
+              title="Acercar mapa"
+              aria-label="Acercar mapa"
+            >
+              <ZoomIn size={14} />
+            </button>
+            <button
+              type="button"
+              className="btn btn-icon btn-sm"
+              onClick={() => adjustMapZoom(-0.35)}
+              disabled={mapZoom <= 1.01}
+              title="Alejar mapa"
+              aria-label="Alejar mapa"
+            >
+              <ZoomOut size={14} />
+            </button>
+            {mapZoom > 1.01 && (
+              <button
+                type="button"
+                className="btn btn-icon btn-sm"
+                onClick={resetMapView}
+                title="Restablecer vista del mapa"
+                aria-label="Restablecer vista"
+              >
+                <RotateCcw size={13} />
+              </button>
+            )}
+          </div>
+          <svg
+            ref={mapSvgRef}
+            className="galaxy-svg"
+            viewBox={mapViewBox}
+            preserveAspectRatio="xMidYMid meet"
+            onPointerDown={handleMapPointerDown}
+            onPointerMove={handleMapPointerMove}
+            onPointerUp={handleMapPointerUp}
+            onPointerCancel={handleMapPointerUp}
+          >
             <defs>
               <marker
                 id="order-arrow-head"
@@ -1238,6 +1418,52 @@ export const GalaxyMapView: React.FC<GalaxyMapViewProps> = ({
           </div>
         </aside>
       </div>
+
+      {/* Mobile Bottom Navigation Bar (shown <=900px only via CSS) */}
+      <nav className="mobile-galaxy-tabs" aria-label="Navegación táctica móvil">
+        <button
+          type="button"
+          className={`mobile-tab-btn ${mobileTab === 'map' ? 'is-active' : ''}`}
+          onClick={() => {
+            click();
+            setMobileTab('map');
+          }}
+        >
+          <MapIcon size={16} />
+          <span>Mapa</span>
+        </button>
+        <button
+          type="button"
+          className={`mobile-tab-btn ${mobileTab === 'fleets' ? 'is-active' : ''}`}
+          onClick={() => {
+            click();
+            setMobileTab('fleets');
+          }}
+        >
+          <Layers size={16} />
+          <span>Flotas</span>
+        </button>
+        <button
+          type="button"
+          className={`mobile-tab-btn ${mobileTab === 'intel' ? 'is-active' : ''}`}
+          onClick={() => {
+            click();
+            setMobileTab('intel');
+          }}
+        >
+          <Film size={16} />
+          <span>Intel{sortedBattles.length > 0 ? ` (${sortedBattles.length})` : ''}</span>
+        </button>
+        <button
+          type="button"
+          className="btn btn-primary btn-sm mobile-tab-submit"
+          disabled={gameState.winner !== null}
+          onClick={handleSubmit}
+        >
+          <Send size={13} />
+          <span>T{gameState.turn}</span>
+        </button>
+      </nav>
 
       {/* Modals */}
       {showDesigner && (

@@ -94,6 +94,37 @@ El repositorio incluye `.github/workflows/build-windows.yml`, que se ejecuta aut
 
 ---
 
+## Testear en Android y Compatibilidad Mobile (Host Directo, QR / Wi-Fi / USB y PWA)
+
+Void Sovereign cuenta con **compatibilidad completa para dispositivos móviles y Android** (controles multi-touch 3D con órbita de 1 dedo y zoom/paneo de 2 dedos, mapa galáctico táctil con pestañas inferiores y pinch-zoom, Battle Scan con hoja deslizable, botón de pantalla completa horizontal, calidad/DPR adaptativos para GPUs móviles y soporte **PWA instalable**).
+
+### Opción 1: Hostear DIRECTAMENTE en tu Android (sin PC, usando Termux)
+Puedes clonar, compilar y hostear el juego localmente dentro del propio celular Android usando **Termux** (instalado desde F-Droid o GitHub Releases):
+
+```bash
+pkg update -y && pkg install -y git nodejs-lts
+git clone https://github.com/PibePlayer/void-sovereign.git
+cd void-sovereign
+bash scripts/host-android-termux.sh
+```
+
+- El script exporta automáticamente `ELECTRON_SKIP_BINARY_DOWNLOAD=1` para instalar solo las dependencias web en ARM64 sin descargar binarios de escritorio.
+- Compila la versión optimizada (`dist/`), levanta el servidor HTTP local con compresión gzip en `http://127.0.0.1:4173` (y en tu red Wi-Fi LAN con código QR) y abre Chrome automáticamente.
+- En **Chrome Android**, abre el menú **`⋮` → "Instalar aplicación" / "Agregar a pantalla principal"** para ejecutar **Void Sovereign** a pantalla completa como app nativa (con caché offline mediante Service Worker).
+
+### Opción 2: Hostear desde tu PC Windows para probar en Android (Wi-Fi QR o Cable USB)
+Haz doble clic en **`host-mobile.bat`** (o ejecuta `npm run host:android` / `npm run host:mobile` en terminal):
+
+```bat
+host-mobile.bat          :: Sirve versión optimizada de producción + QR en terminal + ADB USB
+host-mobile.bat --dev    :: Modo desarrollo en vivo (Vite HMR) accesible desde Android
+```
+
+- **Por Wi-Fi:** Escanea el **código QR** que aparece en la terminal con la cámara de tu Android (asegúrate de estar en la misma red Wi-Fi y permitir Node.js en redes privadas del Firewall de Windows).
+- **Por cable USB (sin Wi-Fi ni Firewall):** Con depuración USB activa, `host-mobile.bat` ejecuta automáticamente `adb reverse tcp:4173 tcp:4173` para que puedas abrir `http://localhost:4173` directo en Chrome del celular.
+
+---
+
 ## Multijugador Asíncrono LAN / Online (`server:async`)
 
 Void Sovereign incluye un servidor WebSocket ligero en Node.js (`server/async-server.ts`) para partidas 1v1 asíncronas entre dos PCs con Windows en red local o Internet:

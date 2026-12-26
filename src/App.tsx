@@ -6,6 +6,7 @@ import { simulateBattle } from './core/combat/simulator';
 import { ACADEMY_CHALLENGES, evaluateAcademyStars } from './core/data/academy';
 import { FACTIONS } from './core/data/catalog';
 import { SKIRMISH_PRESETS } from './core/data/presets';
+import { getRecommendedDefaultQuality } from './core/mobile';
 import { hashStringSeed } from './core/prng';
 import { computeAiTurn } from './core/strategy/aiOpponent';
 import { createNewMatch, resolveTurn } from './core/strategy/gameEngine';
@@ -126,7 +127,11 @@ function buildCinemaSessionFromReport(
 export const App: React.FC = () => {
   const [settings, setSettings] = useState<AppSettings>(() => {
     const saved = safeLoadJson<Partial<AppSettings>>(SETTINGS_STORAGE_KEY, {});
-    return { ...DEFAULT_SETTINGS, ...saved };
+    return {
+      ...DEFAULT_SETTINGS,
+      graphicsQuality: getRecommendedDefaultQuality(),
+      ...saved,
+    };
   });
 
   const [starsByChallengeId, setStarsByChallengeId] = useState<Record<string, number>>(() =>
@@ -150,7 +155,7 @@ export const App: React.FC = () => {
     safeSaveJson(SETTINGS_STORAGE_KEY, settings);
   }, [settings]);
 
-  // Unlock Web Audio and start ambient soundtrack on first user gesture
+  // Unlock Web Audio and start ambient soundtrack on first user gesture (mouse, touch, or keyboard)
   useEffect(() => {
     const unlockOnce = () => {
       soundEngine.unlock();
@@ -158,13 +163,23 @@ export const App: React.FC = () => {
         screen === 'cinema' ? 'battle' : screen === 'conquest' ? 'strategy' : 'menu',
       );
       window.removeEventListener('pointerdown', unlockOnce);
+      window.removeEventListener('touchstart', unlockOnce);
       window.removeEventListener('keydown', unlockOnce);
     };
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        soundEngine.unlock();
+      }
+    };
     window.addEventListener('pointerdown', unlockOnce, { passive: true });
+    window.addEventListener('touchstart', unlockOnce, { passive: true });
     window.addEventListener('keydown', unlockOnce, { passive: true });
+    document.addEventListener('visibilitychange', handleVisibility);
     return () => {
       window.removeEventListener('pointerdown', unlockOnce);
+      window.removeEventListener('touchstart', unlockOnce);
       window.removeEventListener('keydown', unlockOnce);
+      document.removeEventListener('visibilitychange', handleVisibility);
     };
   }, [screen]);
 

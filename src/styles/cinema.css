@@ -1612,10 +1612,137 @@
   color: #ffffff;
 }
 
-@media (max-width: 960px) {
+.cinema-label-short {
+  display: none;
+}
+
+.cinema-label-full {
+  display: inline;
+}
+
+.cinema-scrubber-wrap {
+  touch-action: none;
+}
+
+.cinema-root {
+  height: 100dvh;
+}
+
+@media (pointer: coarse) {
+  .cinema-restore-hud-btn {
+    opacity: 0.68;
+    height: 34px;
+    padding: 0 12px;
+    top: calc(12px + var(--sat, 0px));
+    right: calc(12px + var(--sar, 0px));
+  }
+
+  .cinema-scrubber-wrap {
+    height: 36px;
+  }
+
+  .cinema-scrubber-track {
+    height: 8px;
+  }
+
+  .cinema-scrubber-thumb {
+    width: 18px;
+    height: 18px;
+  }
+
+  .cinema-beat-pin {
+    width: 12px;
+    height: 12px;
+  }
+}
+
+@media (max-width: 1080px) {
+  .cinema-label-full {
+    display: none;
+  }
+
+  .cinema-label-short {
+    display: inline;
+  }
+
   .cinema-top-hud {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(190px, 0.9fr) minmax(180px, 1.1fr) auto;
     gap: 8px;
+    padding: calc(8px + var(--sat, 0px)) calc(12px + var(--sar, 0px)) 8px calc(12px + var(--sal, 0px));
+  }
+}
+
+@media (max-width: 900px) {
+  .cinema-letterbox {
+    height: 24px;
+  }
+
+  .cinema-top-hud {
+    grid-template-columns: 1fr auto;
+    grid-template-areas:
+      'fleet actions'
+      'director director';
+    gap: 6px;
+    padding: calc(8px + var(--sat, 0px)) calc(10px + var(--sar, 0px)) 6px calc(10px + var(--sal, 0px));
+  }
+
+  .cinema-fleet-panel {
+    grid-area: fleet;
+    padding: 6px 8px;
+    gap: 4px;
+    min-width: 0;
+  }
+
+  .cinema-fleet-row {
+    font-size: 11px;
+    gap: 6px;
+  }
+
+  .cinema-fleet-metrics {
+    font-size: 10px;
+    gap: 5px;
+  }
+
+  .cinema-top-actions {
+    grid-area: actions;
+    gap: 5px;
+  }
+
+  .cinema-director-pill {
+    grid-area: director;
+    max-width: 100%;
+    padding: 4px 10px;
+    gap: 1px;
+  }
+
+  .cinema-director-meta {
+    font-size: 9px;
+    gap: 5px;
+  }
+
+  .cinema-caption {
+    font-size: 11.5px;
+  }
+
+  .cinema-subtitle {
+    display: none;
+  }
+
+  .cinema-scan-header-stack {
+    top: calc(114px + var(--sat, 0px));
+    left: calc(10px + var(--sal, 0px));
+    right: calc(10px + var(--sar, 0px));
+  }
+
+  .cinema-scan-banner {
+    font-size: 9.5px;
+    padding: 4px 8px;
+    max-width: 100%;
+  }
+
+  .cinema-scan-filters {
+    flex-wrap: wrap;
+    max-width: 100%;
   }
 
   .cinema-summary-sides {
@@ -1623,14 +1750,204 @@
   }
 
   .cinema-inspector {
-    width: calc(100vw - 36px);
+    left: calc(8px + var(--sal, 0px));
+    right: calc(8px + var(--sar, 0px));
+    width: auto;
     top: auto;
-    bottom: 112px;
-    max-height: 46vh;
+    bottom: calc(106px + var(--sab, 0px));
+    max-height: 44dvh;
+    border-radius: 10px 10px 6px 6px;
   }
 
   .cinema-event-ticker {
-    max-width: calc(100vw - 36px);
-    bottom: 124px;
+    left: calc(10px + var(--sal, 0px));
+    right: calc(10px + var(--sar, 0px));
+    max-width: none;
+    bottom: calc(110px + var(--sab, 0px));
+  }
+
+  .cinema-ticker-item {
+    font-size: 10px;
+    padding: 4px 7px;
+  }
+
+  .cinema-bottom-hud {
+    padding: 6px calc(10px + var(--sar, 0px)) calc(10px + var(--sab, 0px)) calc(10px + var(--sal, 0px));
+    gap: 6px;
+  }
+
+  .cinema-timeline-row {
+    gap: 8px;
+  }
+
+  .cinema-time-readout {
+    min-width: 76px;
+    font-size: 11px;
+  }
+
+  .cinema-controls-row {
+    gap: 6px;
+  }
+
+  .cinema-controls-group {
+    gap: 5px;
+  }
+
+  .cinema-btn {
+    height: 34px;
+    padding: 0 9px;
+    font-size: 11px;
+  }
+
+  .cinema-btn-icon {
+    width: 34px;
+    padding: 0;
+  }
+
+  .cinema-speed-btn {
+    height: 34px;
+    padding: 0 7px;
+    font-size: 10.5px;
+  }
+
+  .cinema-quality-pill {
+    height: 34px;
+    padding: 0 8px;
+    font-size: 10.5px;
+  }
+
+  .cinema-cam-hint {
+    display: none;
+  }
+
+  .cinema-export-toast {
+    left: 10px;
+    right: 10px;
+    bottom: calc(112px + var(--sab, 0px));
+  }
+}
+
+@media (max-width: 520px) {
+  .cinema-btn-export {
+    padding: 0 8px;
+  }
+
+  .cinema-fleet-name {
+    display: none;
+  }
+
+  .cinema-fleet-metrics > span:last-child {
+    display: none;
+  }
+
+  .cinema-inspector {
+    bottom: calc(146px + var(--sab, 0px));
+    max-height: 38dvh;
+  }
+
+  .cinema-event-ticker {
+    bottom: calc(148px + var(--sab, 0px));
+  }
+
+  .cinema-summary-backdrop {
+    padding: 10px;
+  }
+
+  .cinema-summary-hero,
+  .cinema-summary-body,
+  .cinema-summary-footer {
+    padding: 12px 14px;
+  }
+
+  .cinema-summary-title {
+    font-size: 17px;
+  }
+
+  .cinema-summary-footer {
+    flex-wrap: wrap;
+    justify-content: stretch;
+  }
+
+  .cinema-summary-footer .cinema-btn {
+    flex: 1;
+  }
+}
+
+/* Android / Mobile Landscape (short viewport height, e.g. 844x390 or 800x360) */
+@media (max-height: 520px) and (max-width: 980px) {
+  .cinema-letterbox {
+    height: 14px;
+  }
+
+  .cinema-top-hud {
+    grid-template-columns: minmax(175px, 0.85fr) minmax(160px, 1.15fr) auto;
+    grid-template-areas: 'fleet director actions';
+    gap: 8px;
+    padding: calc(5px + var(--sat, 0px)) calc(10px + var(--sar, 0px)) 5px calc(10px + var(--sal, 0px));
+  }
+
+  .cinema-fleet-panel {
+    padding: 4px 8px;
+    gap: 3px;
+  }
+
+  .cinema-fleet-row {
+    font-size: 10px;
+  }
+
+  .cinema-fleet-metrics > span:last-child {
+    display: none;
+  }
+
+  .cinema-director-pill {
+    padding: 4px 8px;
+  }
+
+  .cinema-director-title,
+  .cinema-subtitle {
+    display: none;
+  }
+
+  .cinema-caption {
+    font-size: 11px;
+  }
+
+  .cinema-scan-header-stack {
+    top: calc(58px + var(--sat, 0px));
+    left: calc(10px + var(--sal, 0px));
+  }
+
+  .cinema-inspector {
+    top: calc(56px + var(--sat, 0px));
+    right: calc(10px + var(--sar, 0px));
+    left: auto;
+    bottom: calc(74px + var(--sab, 0px));
+    width: 268px;
+    max-height: none;
+    border-radius: 7px;
+  }
+
+  .cinema-event-ticker {
+    bottom: calc(74px + var(--sab, 0px));
+    max-width: 300px;
+  }
+
+  .cinema-bottom-hud {
+    padding: 4px calc(10px + var(--sar, 0px)) calc(6px + var(--sab, 0px)) calc(10px + var(--sal, 0px));
+    gap: 4px;
+  }
+
+  .cinema-scrubber-wrap {
+    height: 26px;
+  }
+
+  .cinema-btn,
+  .cinema-speed-btn,
+  .cinema-quality-pill {
+    height: 30px;
+  }
+
+  .cinema-btn-icon {
+    width: 30px;
   }
 }

@@ -8,6 +8,8 @@ import {
   Eye,
   EyeOff,
   Film,
+  Maximize2,
+  Minimize2,
   Pause,
   Play,
   Radar,
@@ -23,6 +25,11 @@ import {
 } from 'lucide-react';
 import { soundEngine } from '../audio/SoundEngine';
 import { FACTIONS, HULLS, SPECIALS, WEAPONS } from '../core/data/catalog';
+import {
+  isMobileOrTouchDevice,
+  supportsWebMExport,
+  toggleFullscreenMobile,
+} from '../core/mobile';
 import {
   AppSettings,
   BattleEntityMeta,
@@ -381,6 +388,9 @@ export const BattleCinemaView: React.FC<BattleCinemaViewProps> = ({
   const [showSummary, setShowSummary] = useState<boolean>(false);
   const [exportingPct, setExportingPct] = useState<number | null>(null);
   const [exportToast, setExportToast] = useState<{ text: string; error?: boolean } | null>(null);
+  const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
+  const isTouchDevice = useMemo(() => isMobileOrTouchDevice(), []);
+  const canExportWebM = useMemo(() => supportsWebMExport(), []);
 
   // Refs synced for 60 FPS callbacks without re-creating viewport
   const scannerActiveRef = useRef(scannerActive);
@@ -399,7 +409,8 @@ export const BattleCinemaView: React.FC<BattleCinemaViewProps> = ({
   const isExportingRef = useRef(false);
   const lastHudSyncMsRef = useRef(0);
   const lastShotIdRef = useRef<string | null>(null);
-  const pointerDownPosRef = useRef<{ x: number; y: number } | null>(null);
+  const pointerDownPosRef = useRef<{ x: number; y: number; pointerId: number } | null>(null);
+  const activeCanvasPointersRef = useRef<Set<number>>(new Set());
   const isScrubbingRef = useRef(false);
 
   const entityLookup = useMemo(() => {
@@ -640,21 +651,57 @@ export const BattleCinemaView: React.FC<BattleCinemaViewProps> = ({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [selectEntity, showSummary, togglePlayPause, togglePureCinemaMode, toggleScanner]);
 
-  // Canvas ship click picking (distinguish click from Free Cam drag)
+  // Sync fullscreen state (including Android back-button exit)
+  useEffect(() => {
+    const onFsChange = () => {
+      const doc = document as Document & { webkitFullscreenElement?: Element | null };
+      setIsFullscreen(Boolean(doc.fullscreenElement || doc.webkitFullscreenElement));
+    };
+    document.addEventListener('fullscreenchange', onFsChange);
+    document.addEventListener('webkitfullscreenchange', onFsChange);
+    return () => {
+      document.removeEventListener('fullscreenchange', onFsChange);
+      document.removeEventListener('webkitfullscreenchange', onFsChange);
+    };
+  }, []);
+
+  const handleToggleFullscreen = useCallback(async () => {
+    soundEngine.playUiClick();
+    const active = await toggleFullscreenMobile(true);
+    setIsFullscreen(active);
+  }, []);
+
+  // Canvas ship click/tap picking (distinguish tap from Free Cam drag or 2-finger pinch)
   const handleCanvasPointerDown = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
-    if (e.button !== 0) return;
-    pointerDownPosRef.current = { x: e.clientX, y: e.clientY };
+    activeCanvasPointersRef.current.add(e.pointerId);
+    if (activeCanvasPointersRef.current.size > 1) {
+      // Multi-touch gesture in progress — suppress single-tap picking
+      pointerDownPosRef.current = null;
+      return;
+    }
+    if (e.pointerType !== 'touch' && e.button !== 0) return;
+    pointerDownPosRef.current = { x: e.clientX, y: e.clientY, pointerId: e.pointerId };
   }, []);
 
   const handleCanvasPointerUp = useCallback(
     (e: React.PointerEvent<HTMLDivElement>) => {
-      if (e.button !== 0 || !pointerDownPosRef.current) return;
+      activeCanvasPointersRef.current.delete(e.pointerId);
+      if (
+        (e.pointerType !== 'touch' && e.button !== 0) ||
+        !pointerDownPosRef.current ||
+        pointerDownPosRef.current.pointerId !== e.pointerId
+      ) {
+        return;
+      }
       const dx = e.clientX - pointerDownPosRef.current.x;
       const dy = e.clientY - pointerDownPosRef.current.y;
       pointerDownPosRef.current = null;
-      if (Math.hypot(dx, dy) > 6) return;
+      const maxTapDrag = e.pointerType === 'touch' ? 14 : 6;
+      if (Math.hypot(dx, dy) > maxTapDrag) return;
 
-      const pickedId = viewportRef.current?.pickShipAt(e.clientX, e.clientY) ?? null;
+      const touchTolerance = e.pointerType === 'touch' ? 20 : 0;
+      const pickedId =
+        viewportRef.current?.pickShipAt(e.clientX, e.clientY, touchTolerance) ?? null;
       if (pickedId) {
         selectEntity(pickedId, true);
       }
@@ -662,7 +709,14 @@ export const BattleCinemaView: React.FC<BattleCinemaViewProps> = ({
     [selectEntity],
   );
 
-  // Scrubber pointer drag
+  const handleCanvasPointerCancel = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
+    activeCanvasPointersRef.current.delete(e.pointerId);
+    if (pointerDownPosRef.current?.pointerId === e.pointerId) {
+      pointerDownPosRef.current = null;
+    }
+  }, []);
+
+  // Scrubber pointer drag (mouse + touch safe with pointercancel cleanup)
   const seekFromClientX = useCallback(
     (clientX: number) => {
       const el = scrubberRef.current;
@@ -690,9 +744,11 @@ export const BattleCinemaView: React.FC<BattleCinemaViewProps> = ({
         isScrubbingRef.current = false;
         window.removeEventListener('pointermove', onMove);
         window.removeEventListener('pointerup', onUp);
+        window.removeEventListener('pointercancel', onUp);
       };
       window.addEventListener('pointermove', onMove);
       window.addEventListener('pointerup', onUp);
+      window.addEventListener('pointercancel', onUp);
     },
     [seekFromClientX],
   );
@@ -702,6 +758,13 @@ export const BattleCinemaView: React.FC<BattleCinemaViewProps> = ({
     const vp = viewportRef.current;
     if (!vp || isExportingRef.current) return;
     soundEngine.playUiClick();
+    if (!canExportWebM) {
+      setExportToast({
+        text: 'Tu navegador móvil no soporta grabación WebM directa; usa la grabación de pantalla de Android.',
+        error: true,
+      });
+      return;
+    }
     isExportingRef.current = true;
     setExportToast(null);
     setExportingPct(0);
@@ -742,7 +805,7 @@ export const BattleCinemaView: React.FC<BattleCinemaViewProps> = ({
       isExportingRef.current = false;
       setExportingPct(null);
     }
-  }, [battleLog]);
+  }, [battleLog, canExportWebM]);
 
   useEffect(() => {
     if (!exportToast) return;
@@ -1081,6 +1144,7 @@ export const BattleCinemaView: React.FC<BattleCinemaViewProps> = ({
         className={`cinema-canvas-host ${cameraMode === 'free' ? 'is-free-cam' : ''}`}
         onPointerDown={handleCanvasPointerDown}
         onPointerUp={handleCanvasPointerUp}
+        onPointerCancel={handleCanvasPointerCancel}
       />
 
       {/* Optional Cinematic Letterbox Bars */}
@@ -1098,7 +1162,11 @@ export const BattleCinemaView: React.FC<BattleCinemaViewProps> = ({
             <div className="cinema-scan-header-stack">
               <div className="cinema-scan-banner">
                 <span className="cinema-scan-dot" />
-                <span>ESCÁNER TÁCTICO — CLIC EN NAVE PARA INSPECCIONAR</span>
+                <span>
+                  {isTouchDevice
+                    ? 'ESCÁNER — TOCA UNA NAVE PARA INSPECCIONAR'
+                    : 'ESCÁNER TÁCTICO — CLIC EN NAVE PARA INSPECCIONAR'}
+                </span>
               </div>
 
               <div className="cinema-scan-filters" role="group" aria-label="Filtros del Escáner Táctico">
@@ -1256,7 +1324,7 @@ export const BattleCinemaView: React.FC<BattleCinemaViewProps> = ({
           title="Restaurar interfaz táctica (Tecla H)"
         >
           <Eye size={13} />
-          <span>Mostrar HUD (H)</span>
+          <span>{isTouchDevice ? 'Mostrar HUD' : 'Mostrar HUD (H)'}</span>
         </button>
       )}
 
@@ -1341,7 +1409,7 @@ export const BattleCinemaView: React.FC<BattleCinemaViewProps> = ({
             {subtitle && <div className="cinema-subtitle">{subtitle}</div>}
           </div>
 
-          {/* Right: Battle Scan Toggle, Pure Cinema Mode, Settings, Back */}
+          {/* Right: Battle Scan Toggle, Pure Cinema Mode, Fullscreen, Settings, Back */}
           <div className="cinema-top-actions">
             <button
               type="button"
@@ -1351,7 +1419,12 @@ export const BattleCinemaView: React.FC<BattleCinemaViewProps> = ({
               title="Activar o desactivar Escáner Táctico de Batalla (Tecla S)"
             >
               <Radar size={15} />
-              <span>{scannerActive ? 'ESCÁNER ACTIVO (S)' : 'ACTIVAR ESCÁNER (S)'}</span>
+              <span className="cinema-label-full">
+                {scannerActive ? 'ESCÁNER ACTIVO (S)' : 'ACTIVAR ESCÁNER (S)'}
+              </span>
+              <span className="cinema-label-short">
+                {scannerActive ? 'ESCÁNER' : 'ESCÁNER'}
+              </span>
             </button>
 
             <button
@@ -1362,6 +1435,16 @@ export const BattleCinemaView: React.FC<BattleCinemaViewProps> = ({
               aria-label="Modo Cine Puro"
             >
               <EyeOff size={15} />
+            </button>
+
+            <button
+              type="button"
+              className={`cinema-btn cinema-btn-icon ${isFullscreen ? 'cinema-btn-active' : ''}`}
+              onClick={handleToggleFullscreen}
+              title={isFullscreen ? 'Salir de Pantalla Completa' : 'Pantalla Completa (Landscape en Móvil)'}
+              aria-label={isFullscreen ? 'Salir de Pantalla Completa' : 'Pantalla Completa'}
+            >
+              {isFullscreen ? <Minimize2 size={15} /> : <Maximize2 size={15} />}
             </button>
 
             <button
@@ -1386,7 +1469,7 @@ export const BattleCinemaView: React.FC<BattleCinemaViewProps> = ({
               }}
             >
               <ArrowLeft size={15} />
-              <span>Salir</span>
+              <span className="cinema-label-full">Salir</span>
             </button>
           </div>
         </header>
@@ -1738,7 +1821,7 @@ export const BattleCinemaView: React.FC<BattleCinemaViewProps> = ({
               title="Reproducir / Pausar (Espacio)"
             >
               {playing ? <Pause size={15} /> : <Play size={15} />}
-              <span>{playing ? 'Pausar' : 'Reproducir'}</span>
+              <span className="cinema-label-full">{playing ? 'Pausar' : 'Reproducir'}</span>
             </button>
 
             <button
@@ -1772,13 +1855,20 @@ export const BattleCinemaView: React.FC<BattleCinemaViewProps> = ({
               onClick={handleToggleCameraMode}
             >
               {cameraMode === 'cinematic' ? <Film size={14} /> : <Camera size={14} />}
-              <span>
+              <span className="cinema-label-full">
                 {cameraMode === 'cinematic' ? 'Director Cinematográfico' : 'Cámara Libre'}
+              </span>
+              <span className="cinema-label-short">
+                {cameraMode === 'cinematic' ? 'Director' : 'Libre'}
               </span>
             </button>
 
             {cameraMode === 'free' && (
-              <span className="cinema-cam-hint">Arrastrar: Orbitar · Der/Shift: Mover · Rueda: Zoom</span>
+              <span className="cinema-cam-hint">
+                {isTouchDevice
+                  ? '1 dedo: Orbitar · 2 dedos: Zoom / Mover'
+                  : 'Arrastrar: Orbitar · Der/Shift: Mover · Rueda: Zoom'}
+              </span>
             )}
 
             <button
@@ -1791,21 +1881,29 @@ export const BattleCinemaView: React.FC<BattleCinemaViewProps> = ({
               title="Cambiar calidad gráfica"
             >
               <Sparkles size={13} />
-              <span>CALIDAD: {formatQualityLabel(settings.graphicsQuality)}</span>
+              <span className="cinema-label-full">
+                CALIDAD: {formatQualityLabel(settings.graphicsQuality)}
+              </span>
+              <span className="cinema-label-short">
+                {formatQualityLabel(settings.graphicsQuality)}
+              </span>
             </button>
 
             <button
               type="button"
-              className="cinema-btn"
+              className="cinema-btn cinema-btn-export"
               onClick={handleExportWebM}
               disabled={exportingPct !== null}
               title="Grabar y exportar repetición completa en formato WebM"
             >
               {exportingPct !== null ? <Video size={14} /> : <Download size={14} />}
-              <span>
+              <span className="cinema-label-full">
                 {exportingPct !== null
                   ? `Exportando ${exportingPct}%...`
                   : 'Exportar Video (.webm)'}
+              </span>
+              <span className="cinema-label-short">
+                {exportingPct !== null ? `${exportingPct}%` : 'WebM'}
               </span>
             </button>
           </div>
